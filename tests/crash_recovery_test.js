@@ -25,9 +25,16 @@ function child() {
   // fault injection: kill the process right before / after the step under test
   const fsp = fs.promises, oRename = fsp.rename, oStat = fsp.stat, oRenameSync = fs.renameSync;
   let justPlaced = null; // the new file has just been renamed into place: the next look at it is the undo entry
-  fsp.rename = async (a, b) => { const part = String(a).endsWith('.pixelpress-part'); if (part) hit('before-place'); const r = await oRename(a, b); if (part) justPlaced = String(b); return r; };
+  fsp.rename = async (a, b) => {
+    const part = String(a).endsWith('.pixelpress-part');
+    if (part) { hit('before-place'); if (renameFails > 0 && --renameFails === 0) { const e = new Error('EBUSY: file is locked'); e.code = 'EBUSY'; throw e; } }
+    const r = await oRename(a, b);
+    if (String(b).includes('PixelPress originals')) hit('after-backup');
+    if (part) justPlaced = String(b); return r;
+  };
   fsp.stat = async (p, ...r) => { if (justPlaced && String(p) === justPlaced) { justPlaced = null; hit('before-undo-entry'); } return oStat(p, ...r); };
-  const shellTrash = async (p) => { hit('before-trash'); await trash(p); hit('after-trash'); };
+  const shellTrash = async (p) => { if (process.env.CR_NOBIN) throw new Error('no Recycle Bin on this drive'); hit('before-trash'); await trash(p); hit('after-trash'); };
+  let renameFails = +process.env.CR_RENAME_FAIL || 0;
   fs.renameSync = (a, b) => { if (String(a).includes('last.json.')) hit('saving-undo'); return oRenameSync(a, b); };
   const fake = { app: { isPackaged: false, whenReady: () => new Promise(() => {}), on() {} }, BrowserWindow: function () {}, ipcMain: { handle() {} }, dialog: {}, shell: { trashItem: shellTrash }, nativeImage: { createFromPath: () => ({ isEmpty: () => true }) } };
   const o = Module._load; Module._load = function (r, ...a) { return r === 'electron' ? fake : o.call(this, r, ...a); };
@@ -62,13 +69,16 @@ function parent() {
     { name: 'crash after the new file is in place, before its undo entry', crash: 'before-undo-entry', at: 2, mode: 'overwrite' },
     { name: 'crash while saving the undo record', crash: 'saving-undo', at: 1, mode: 'overwrite' },
     { name: 'crash half way, separate output folder', crash: 'before-place', at: 3, mode: 'folder' },
+    { name: 'no Recycle Bin (NAS): crash right after the original was moved to the backup folder', crash: 'after-backup', at: 2, mode: 'overwrite', env: { CR_NOBIN: '1' } },
+    { name: 'locked file: the new file cannot be put in place after the original went to the bin', crash: '', at: 0, mode: 'overwrite', env: { CR_RENAME_FAIL: '2' }, noKill: true },
   ];
   for (const s of scenarios) {
     const T = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-crash-'));
     fs.mkdirSync(path.join(T, 'in')); fs.mkdirSync(path.join(T, 'bin'));
     const orig = {}; for (const f of SRC) { fs.copyFileSync(path.join(C, f), path.join(T, 'in', f)); orig[f] = sha(path.join(T, 'in', f)); }
-    const r1 = run(T, { CR_CRASH: s.crash, CR_AT: String(s.at), CR_MODE: s.mode });
-    ck(`[${s.name}] the app was killed`, r1.signal === 'SIGKILL', `signal=${r1.signal} ${String(r1.stderr).slice(-200)}`);
+    const r1 = run(T, { CR_CRASH: s.crash, CR_AT: String(s.at), CR_MODE: s.mode, ...(s.env || {}) });
+    if (s.noKill) ck(`[${s.name}] the batch finished and kept its journal`, r1.status === 0 && fs.existsSync(path.join(T, 'j.log')), `status=${r1.status} ${String(r1.stderr).slice(-200)}`);
+    else ck(`[${s.name}] the app was killed`, r1.signal === 'SIGKILL', `signal=${r1.signal} ${String(r1.stderr).slice(-200)}`);
     let copies = allCopies(T);
     ck(`[${s.name}] right after the crash every original still exists byte for byte`, Object.values(orig).every((h) => copies.has(h)));
     const r2 = run(T, { CR_CMD: 'recover' });

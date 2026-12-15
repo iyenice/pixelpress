@@ -603,6 +603,14 @@ function imageDims(buf) {
       // tile, which made the memory estimate far too small). Needs the start of the file only.
       const m = require('../heic').heifMetadata(buf);
       if (m.dims) return m.dims;
+      // container not readable from this part of the file: largest genuine size box (never a tile only)
+      let best = null;
+      for (let k = buf.indexOf('ispe'); k > 0 && k + 16 <= buf.length; k = buf.indexOf('ispe', k + 4)) {
+        if (k < 4 || buf.readUInt32BE(k - 4) !== 20 || buf.readUInt32BE(k + 4) !== 0) continue;
+        const w = buf.readUInt32BE(k + 8), h = buf.readUInt32BE(k + 12);
+        if (w > 0 && h > 0 && (!best || w * h > best.w * best.h)) best = { w, h };
+      }
+      if (best) return best;
     }
   } catch {}
   return null;
@@ -613,7 +621,7 @@ function memEstimate(dims, speed) {
   // Instant runs no quality checker: measured peaks are ~10 MB/MP (Jpegli) and, for rotated
   // photos, ~15 MB/MP of pixel buffers here. 30 MB/MP leaves room; the old 150 MB/MP figure
   // let only two 24 MP photos run at once on a 16 GB machine.
-  if (speed === 'instant') return Math.round(mp * 30e6 + 150e6);
+  if (speed === 'instant') return Math.round(mp * 32e6 + 150e6); // >= the in-process need of a 16-bit TIFF (runtime.memGuard)
   // ppscore: ~95 MB/MP (low-memory, 1 worker) up to ~140 MB/MP with 3 workers; + encoders.
   return Math.round(mp * (mp > 16 && os.totalmem() < 15.5e9 ? 105 : 150) * 1e6 + 200e6);
 }

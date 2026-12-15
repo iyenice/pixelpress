@@ -165,11 +165,13 @@ ipcMain.handle('analyze', async (e, { file, opts, prevId }) => {
   const got = await runtime.memAcquire(media.memEstimate(head && (media.imageDims(head) || require('./engine/inputs').foreignDims(head)), opts.speed));
   try {
     const b = await codecs.buildCandidates(file, opts, (stage) => { if (!e.sender.isDestroyed()) e.sender.send('analyze-progress', { id, stage }); });
-    const s = { tmp: b.tmp, src: file.path, size: file.size, ext: b.ext, candidates: b.candidates, dims: b.ctx.dims };
+    const s = { tmp: b.tmp, src: file.path, size: file.size, ext: b.ext, candidates: b.candidates, dims: b.ctx.dims, ctx: b.ctx };
     sessions.set(id, s);
     const cands = [];
-    for (const c of b.candidates) cands.push({ ...codecs.summarize([c])[0], preview: await previewPath(s, c) });
-    return { ok: true, id, candidates: cands, winnerKey: b.winner ? b.winner.key : null, errors: [...b.errors, ...(b.notes || [])], original: path.join(b.tmp, b.ctx.inName) };
+    // every result is shown for comparison; one that misses the selected quality cannot be saved
+    for (const c of b.candidates) cands.push({ ...codecs.summarize([c])[0], preview: await previewPath(s, c), blocked: codecs.qualityProblem(c, b.ctx) });
+    const pick = b.winner && !codecs.qualityProblem(b.winner, b.ctx) ? b.winner.key : null;
+    return { ok: true, id, candidates: cands, winnerKey: pick, errors: [...b.errors, ...(b.notes || [])], original: path.join(b.tmp, b.ctx.inName) };
   } catch (err) {
     return { ok: false, id, error: String(err.message || err) };
   } finally {
@@ -180,6 +182,8 @@ ipcMain.handle('analyze', async (e, { file, opts, prevId }) => {
 ipcMain.handle('save-candidate', async (_e, { id, key, mode, opts, outRoot }) => {
   const s = sessions.get(id); if (!s) return { ok: false, error: 'Session expired, analyze again.' };
   const c = s.candidates.find((x) => x.key === key); if (!c) return { ok: false, error: 'Unknown result' };
+  const problem = codecs.qualityProblem(c, s.ctx);
+  if (problem) return { ok: false, error: `Not saved: this result is ${problem.replace(/^below/, 'below')} for the selected quality - original left untouched` };
   let dest;
   let reservedByMe = false;
   if (mode === 'saveas') {

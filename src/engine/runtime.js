@@ -110,8 +110,9 @@ async function slotted(n, fn) {
 // JPEG, the crop check. Measured: the decoded samples plus about 22 bytes per pixel of working
 // copies (RGBA, resampling, PNG encoding). Running out of memory here would end the whole app, so:
 //  - a picture that can never fit on this PC (over 60 % of its memory) is refused at once;
-//  - otherwise the job waits (up to a minute) until enough memory is free - other photos of the
-//    batch finish first, so workers are reduced automatically - and only then refuses.
+//  - how many big pictures are worked on at once is already limited by memAcquire (each job
+//    reserves its estimate - at least this need - from half of the PC's memory);
+//  - if other programs have taken the memory, the job waits up to a minute for it, then refuses.
 // The original is always left untouched.
 const WORK_BYTES_PER_PX = 22;
 function inProcessNeed(dims, sampleBytesPerPx = 3) {

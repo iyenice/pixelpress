@@ -178,6 +178,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     if (!winner) {
       if (!failures.length || failures.every((x) => /skipped/.test(x))) {
         // Nothing applicable (e.g. transparent HEIC with JPEG-only output): keep the original untouched.
+        if (b.ctx.resized) return { ok: false, error: 'Not resized: no enabled format can store this picture (transparency) - original left untouched', candidates: summary };
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
         const note = ['No enabled format supports this image (transparency) - original kept'];
         if (opts.outputMode === 'overwrite') return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };

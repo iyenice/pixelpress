@@ -300,10 +300,11 @@ const OPTS = { mode: 'smart', speed: 'balanced', target: 80, formats: { jpegli: 
         ['passes', ok, null], ['search exhausted', { ...ok, belowTarget: true }, /below/], ['not measured at full size', { ...ok, unverified: true }, /not measured/],
         ['missing score', { ...ok, score: null }, /missing or invalid/], ['NaN score', { ...ok, score: NaN }, /missing or invalid/], ['score under target', { ...ok, score: 79.9 }, /below/],
         ['detail under threshold', { ...ok, grain: 0.4 }, /detail/], ['NaN detail', { ...ok, grain: NaN }, /detail/], ['Butteraugli missing', { ...ok, ba: undefined }, /not validated/],
-        ['Butteraugli over limit', { ...ok, ba: 2.5 }, /Butteraugli/], ['lossless is always fine', { lossless: true }, null],
+        ['Butteraugli over limit', { ...ok, ba: 2.5 }, /Butteraugli/], ['Butteraugli not measurable (opaque photo)', { ...ok, ba: -1 }, /could not be measured/], ['lossless is always fine', { lossless: true }, null],
       ];
       check('robust', 'final quality check: every missing, invalid or failing measurement is refused', cases.every(([, c, want]) => { const p = qualityProblem(c, ctx); return want ? want.test(p || '') : p === null; }),
         cases.map(([n, c]) => `${n}=${qualityProblem(c, ctx)}`).join('; '));
+      check('robust', 'Butteraugli not measurable is accepted only for a transparent picture', qualityProblem({ ...ok, ba: -1 }, { ...ctx, alpha: true }) === null);
       check('robust', 'Instant (no measurement by design) is not refused for lacking a score', qualityProblem({ score: null }, { gates: ctx.gates, speed: { oneShot: true } }) === null);
     }
     process.env.PIXELPRESS_MAX_MP = '5'; // pretend a small PC: a 12 MP HEIC is then too large to decode here

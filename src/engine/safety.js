@@ -183,6 +183,7 @@ async function flushDates() {
 // start finishes or removes half-written files and says what happened.
 const journalPath = () => process.env.PIXELPRESS_JOURNAL || (process.env.PIXELPRESS_TEST ? null : path.join(app.getPath('userData'), 'batch-journal.log'));
 let journalActive = false;
+let journalKeep = false; // a step was left half done: the journal must survive this batch
 
 // Each line is flushed to disk before the step it describes goes ahead, so a crash or power cut at
 // any point leaves enough to finish or undo the batch at the next start.
@@ -198,7 +199,7 @@ function journalStart(n, mode) {
   journalActive = true;
   try { fs.writeFileSync(p, JSON.stringify({ t: Date.now(), ev: 'start', n, mode }) + '\n'); } catch {}
 }
-function journalEnd(keepFile = false) { journalActive = false; const p = journalPath(); if (p && !keepFile) try { fs.rmSync(p, { force: true }); } catch {} }
+function journalEnd(keepFile = false) { journalActive = false; const keep = keepFile || journalKeep; journalKeep = false; const p = journalPath(); if (p && !keep) try { fs.rmSync(p, { force: true }); } catch {} }
 
 function recoverOneJournal(p) {
   if (!p || !fs.existsSync(p)) return null;
@@ -208,6 +209,7 @@ function recoverOneJournal(p) {
   const total = start.n || 0;
   const done = new Set(lines.filter((l) => l.ev === 'done').map((l) => l.src));
   const trashedEv = new Map(lines.filter((l) => l.ev === 'trashed').map((l) => [l.src, l]));
+  const backupOf = new Map(lines.filter((l) => l.ev === 'backup' && l.backup).map((l) => [l.src, l.backup]));
   let finished = 0, removed = 0;
   const finishedSrc = new Set();
   for (const l of lines.filter((x) => x.ev === 'part' && !done.has(x.src))) {
@@ -221,11 +223,12 @@ function recoverOneJournal(p) {
   // Undo record of the interrupted batch: every recorded entry, plus files placed after their
   // last record (crash between placing a file and recording it, or finished just above).
   const entries = lines.filter((l) => l.ev === 'undo' && l.e).map((l) => l.e);
+  for (const e of entries) if (e.kind === 'replace' && !e.backup && backupOf.has(e.src)) e.backup = backupOf.get(e.src);
   const have = new Set(entries.map((e) => e.dest));
   for (const l of lines.filter((x) => x.ev === 'part')) {
     if (have.has(l.dest) || !fs.existsSync(l.dest) || fs.existsSync(l.part)) continue;
     let outSize = null; try { outSize = fs.statSync(l.dest).size; } catch {}
-    if (l.overwrite) { if (fs.existsSync(l.src) && l.src !== l.dest) continue; const tv = trashedEv.get(l.src); if (!tv && !finishedSrc.has(l.src)) continue; entries.push({ kind: 'replace', src: l.src, dest: l.dest, backup: (tv && tv.backup) || null, srcSize: l.srcSize, outSize }); }
+    if (l.overwrite) { if (fs.existsSync(l.src) && l.src !== l.dest) continue; const tv = trashedEv.get(l.src); if (!tv && !finishedSrc.has(l.src)) continue; entries.push({ kind: 'replace', src: l.src, dest: l.dest, backup: (tv && tv.backup) || backupOf.get(l.src) || null, srcSize: l.srcSize, outSize }); }
     else entries.push({ kind: 'output', dest: l.dest, outSize });
     have.add(l.dest);
   }
@@ -259,7 +262,7 @@ function journalRecover() {
     const r = recoverOneJournal(p);
     if (!r) continue;
     if (!agg) agg = r;
-    else { agg.total += r.total; agg.done += r.done; agg.finished += r.finished; agg.removed += r.removed; }
+    else { agg.total += r.total; agg.done += r.done; agg.finished += r.finished; agg.removed += r.removed; agg.undoable = Math.max(agg.undoable || 0, r.undoable || 0); }
   }
   return agg;
 }
@@ -289,6 +292,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
           const bdir = path.join(path.dirname(src), BACKUP_DIR);
           await fsp.mkdir(bdir, { recursive: true });
           bPath = await uniquePath(path.join(bdir, path.basename(src)));
+          if (!standalone) journalLog({ ev: 'backup', src, backup: bPath }); // before the move: recovery and Undo know where it went
           await fsp.rename(src, bPath);
           placed.backup = bPath;
         } catch (e2) { await fsp.rm(part, { force: true }).catch(() => {}); throw new Error('could not move the original aside (no Recycle Bin, no write access) - original untouched'); }
@@ -299,6 +303,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
     }
     try { await fsp.rename(part, dest); } catch (e) {
       if (movedOriginal) {
+        journalKeep = true; // keep the journal: the next start puts the verified copy in place and records it for Undo
         const where = placed.backup ? `"${placed.backup}"` : 'the Recycle Bin';
         throw new Error(`Could not rename verified output into place (${e.code || e.message}). Original is in ${where}; verified output is at "${part}"`);
       }
@@ -322,8 +327,12 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
 async function copyKeptOriginal(src, outExt, opts, outRoot) {
   const srcStat = await fsp.stat(src);
   const dest = await destinationFor(src, outExt, opts, outRoot);
-  journalLog({ ev: 'part', src, dest, part: dest + '.pixelpress-copy', overwrite: false });
-  try { await fsp.copyFile(src, dest); } finally { reservedNames.delete(dest.toLowerCase()); }
+  const part = dest + '.pixelpress-copy';
+  journalLog({ ev: 'part', src, dest, part, overwrite: false });
+  // copied under a temporary name and renamed: a crash never leaves a cut-off copy under the real name
+  try { await fsp.copyFile(src, part); await fsp.rename(part, dest); }
+  catch (e) { await fsp.rm(part, { force: true }).catch(() => {}); throw e; }
+  finally { reservedNames.delete(dest.toLowerCase()); }
   await applyDates(dest, srcStat, opts);
   undoNote({ kind: 'output', dest, outSize: srcStat.size });
   return dest;
@@ -333,14 +342,20 @@ const undoPath = () => process.env.PIXELPRESS_UNDO || (process.env.PIXELPRESS_TE
 
 function saveUndo(m) {
   const p = undoPath();
-  if (!p) return;
+  if (!p) return true;
   const tmpP = `${p}.${process.pid}.tmp`;
   try {
     const fd = fs.openSync(tmpP, 'w');
     try { fs.writeSync(fd, JSON.stringify(m)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(tmpP, p); // atomic: the old record or the new one, never a half-written file
     return true;
-  } catch { try { fs.rmSync(tmpP, { force: true }); } catch {} return false; }
+  } catch {
+    try { fs.rmSync(tmpP, { force: true }); } catch {}
+    // the previous batch's record must not stay as "last batch": Undo would revert the wrong batch.
+    // This batch's record stays in the journal and is rebuilt at the next start.
+    try { fs.rmSync(p, { force: true }); } catch {}
+    return false;
+  }
 }
 
 function loadUndo() { const p = undoPath(); if (!p) return null; try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } }

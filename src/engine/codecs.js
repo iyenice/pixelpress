@@ -78,7 +78,7 @@ const SPEED = {
 /** Decode with Chromium (nativeImage) and write a binary PPM for MozJPEG,
  *  whose old cjpeg build only reads PPM/BMP/Targa. */
 async function writePPM(srcInTmp, ppmPath, dims) {
-  await memGuard(dims, 4);
+  await memGuard(dims, 4, { waitMs: 0 }); // runs inside a CPU slot: never wait here
   const img = nativeImage.createFromPath(srcInTmp);
   if (img.isEmpty()) throw new Error('decode failed');
   const { width, height } = img.getSize();
@@ -167,7 +167,7 @@ class Scorer {
     const s = await slotted(1, () => run('ssimulacra2', [this.refName || 'in', file], this.tmp));
     const m = /(-?\d+(?:\.\d+)?)\s*$/.exec(s.out.trim());
     if (s.code !== 0 || !m) throw new Error('quality check failed');
-    return { s2: parseFloat(m[1]), ba: -1, ba3: -1, grain: 1, grainLow: 0 };
+    return { s2: parseFloat(m[1]), ba: -1, ba3: -1, grain: null, grainLow: 0, fallback: true }; // no Butteraugli / detail measure here
   }
   // Resolves once the checker has exited, so its temp files can be deleted safely.
   async close() {
@@ -367,6 +367,9 @@ function qualityProblem(c, ctx) {
   if (c.grain != null && (!Number.isFinite(c.grain) || c.grain < g.grainMin)) return 'fine detail below the threshold';
   if (sp.butteraugli) {
     if (c.ba == null || Number.isNaN(c.ba)) return 'not validated';
+    // -1: Butteraugli could not be measured. Only transparent pictures have a known reason for
+    // that; for anything else the result counts as unvalidated.
+    if (c.ba < 0 && !ctx.alpha) return 'Butteraugli could not be measured';
     if (c.ba >= 0 && c.ba > g.baMax) return 'Butteraugli over the limit';
   }
   return null;
@@ -725,6 +728,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
   // Quality metrics can't judge tiny images (thin strips, icons): use the fixed standard setting.
   if (ctx.dims && Math.min(ctx.dims.w, ctx.dims.h) < 64 && !ctx.speed.oneShot) ctx.speed = { ...SPEED.instant };
   const alpha = !isJpeg && pngHasAlpha(head);
+  ctx.alpha = alpha;
   // PNG with an embedded colour profile: Chromium's decode may colour-convert, so skip MozJPEG.
   const mozOk = isJpeg || isHeic || !pngHasIcc(head);
   const fmts = opts.formats;

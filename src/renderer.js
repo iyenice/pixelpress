@@ -1006,7 +1006,7 @@ async function singleAnalyze() {
   }
   $('sTargetInfo').textContent += ` · ${fmtTime(Date.now() - started)}`;
   $('sErr').textContent = (single.res.errors || []).join('\n');
-  singleSelect(single.res.winnerKey || single.res.candidates[0].key);
+  singleSelect(single.res.winnerKey || (single.res.candidates.find((x) => !x.blocked) || single.res.candidates[0]).key);
 }
 API.onAnalyzeProgress((d) => { if (single.busy && d && d.stage != null) $('sStageTxt').textContent = 'Analyzing… ' + d.stage; });
 
@@ -1021,10 +1021,10 @@ function singleSelect(key) {
   $('sList').innerHTML = res.candidates.map((x) => {
     const p = orig > 0 && Number.isFinite(x.size) ? Math.round((1 - x.size / orig) * 100) : 0;
     const isSel = x.key === key;
-    return `<div class="res ${isSel ? 'sel' : ''} ${x.belowTarget ? 'miss' : ''}" data-k="${esc(x.key)}" role="option" tabindex="0" aria-selected="${isSel}">
+    return `<div class="res ${isSel ? 'sel' : ''} ${x.belowTarget || x.blocked ? 'miss' : ''}" ${x.blocked ? `title="${esc('Cannot be saved: ' + x.blocked)}"` : ''} data-k="${esc(x.key)}" role="option" tabindex="0" aria-selected="${isSel}">
       <div class="n">${esc(x.label)}${x.key === res.winnerKey ? '<span class="star" title="Automatic pick">★</span>' : ''}</div>
       <div class="sz">${fmtBytes(x.size)}</div>
-      <div class="meta">${esc(x.setting)} · score ${fmtScore(x.score) || '—'}${x.belowTarget ? ' · below target' : ''}${x.preview ? '' : ' · no preview'}</div>
+      <div class="meta">${esc(x.setting)} · score ${fmtScore(x.score) || '—'}${x.blocked ? ' · ' + esc(x.blocked) : ''}${x.preview ? '' : ' · no preview'}</div>
       <div class="pct ${p < 0 ? 'up' : ''}">${fmtPct(p)}</div>
       <div class="barw"><div style="width:${max > 0 ? (x.size / max) * 100 : 0}%"></div></div>
     </div>`;
