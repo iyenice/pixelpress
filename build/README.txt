@@ -27,7 +27,9 @@ How to use
   Save or Save as.
 
 Speed
-- Instant (default): one Jpegli pass at a measured setting, no quality checks. Fastest.
+- Instant (default): one Jpegli pass at a setting that aims for the quality target. The result
+  is not measured: in tests about 1 photo in 5 landed a little below the target (lowest 70 for a
+  target of 80, no visible difference at normal size). Fastest.
 - Fast: Jpegli with up to 3 checked attempts per photo.
 - Balanced: Jpegli and MozJPEG compete; a final Butteraugli check on the riskiest areas.
 - Maximum: every enabled encoder, finer search.
@@ -89,8 +91,8 @@ Known limits
 Third-party tools and their licences: THIRD_PARTY.txt and resources\bin\licenses
 
 Version history
-- 1.0.1: never saves a result below the chosen quality (the original is kept, or the row says
-  why a resize / metadata removal was not done); pictures too large for the PC's memory are
+- 1.0.1: Fast, Balanced and Maximum never save a result below the chosen quality (the original
+  is kept, or the row says why a resize / metadata removal was not done); pictures too large for the PC's memory are
   refused instead of closing the app; Undo also works after a crash or power cut during a batch;
   steadier file list on long batches; smaller download.
 - 1.0.0 (12 Dec 2026): first public release.

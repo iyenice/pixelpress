@@ -6,7 +6,7 @@ A photo compressor for Windows. It makes JPEG, HEIC, WebP and TIFF photos from p
 
 ## What it does
 
-- **Compresses with Jpegli** (and optionally MozJPEG, WebP, AVIF, JPEG XL). The default "Instant" speed makes one Jpegli pass at a measured setting. Fast, Balanced and Maximum check every photo with SSIMULACRA2 and Butteraugli and search for the smallest file that still passes.
+- **Compresses with Jpegli** (and optionally MozJPEG, WebP, AVIF, JPEG XL). The default "Instant" speed makes one Jpegli pass at a setting that aims for the quality target, without measuring the result. Fast, Balanced and Maximum check every photo with SSIMULACRA2 and Butteraugli and search for the smallest file that still passes.
 - **Keeps what belongs to the photo:** EXIF, XMP, IPTC, colour profile, HDR gain maps, data stored after the image (Samsung extras, Android motion-photo video), file dates including "Date created".
 - **Auto-rotate:** photos with a rotation tag are turned upright for real, gain map included.
 - **Never makes things worse:** a file is kept as it is when the saving is under 5 %, when it is already heavily compressed, or when it was already optimized. Where possible such files get a lossless repack (identical pixels).
@@ -26,7 +26,7 @@ These are measurements on specific photo sets, not general claims.
 - 331 iPhone and camera photos, Instant speed, 8-core laptop: 1124 MB → 614 MB (−45 %) at about 0.2–0.3 s per photo.
 - 430 files from 45 camera makers (incl. 98 deliberately malformed files): no wrong or damaged output, no changed original.
 - 1,512 full-resolution photos that a photo service had already re-compressed: 4.70 GB → 3.55 GB (−24 %), no errors.
-- On already re-compressed photos Instant is less safe (a few results fall below the quality target); use Fast there, it checks each photo.
+- Instant aims for the quality target but does not measure it: in tests about 1 photo in 5 landed a little below the target (lowest 70.4 for 80; on 1,512 already re-compressed photos the median was 81.5). Fast, Balanced and Maximum check every photo and never save a result below the target.
 
 Result files are in `tests/reference/`.
 

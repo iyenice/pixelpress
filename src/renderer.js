@@ -109,7 +109,7 @@ function check(id, key, onChange) {
 
 seg('modeSeg', 'mode', VALID_MODES, paintMode);
 const SPEED_NOTES = {
-  instant: 'Like JPEGmini: one fast Jpegli pass at a measured setting, no quality checks. Under a second per photo.',
+  instant: 'One fast Jpegli pass at a setting that aims for the target. Not measured: about 1 photo in 5 lands a little below it. Fast or Balanced check every photo.',
   fast: 'Jpegli only, up to 3 attempts per photo, no final Butteraugli check.',
   balanced: 'Jpegli and MozJPEG compete; one final Butteraugli check on the riskiest areas.',
   max: 'Every enabled encoder, finer search, final Butteraugli check. Slowest.',
