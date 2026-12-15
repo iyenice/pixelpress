@@ -599,8 +599,15 @@ function imageDims(buf) {
     } else if (buf.length >= 24 && buf.readUInt32BE(0) === 0x89504e47) {
       return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
     } else {
-      const k = buf.indexOf('ispe');
-      if (k > 0 && k + 16 <= buf.length) return { w: buf.readUInt32BE(k + 8), h: buf.readUInt32BE(k + 12) };
+      // HEIC: the largest declared size (the first size box is often one 512 x 512 tile of a grid,
+      // which made the memory estimate far too small)
+      let best = null;
+      for (let k = buf.indexOf('ispe'); k > 0 && k + 16 <= buf.length; k = buf.indexOf('ispe', k + 4)) {
+        if (k < 4 || buf.readUInt32BE(k - 4) !== 20 || buf.readUInt32BE(k + 4) !== 0) continue; // a real 'ispe' box, not image data
+        const w = buf.readUInt32BE(k + 8), h = buf.readUInt32BE(k + 12);
+        if (w > 0 && h > 0 && (!best || w * h > best.w * best.h)) best = { w, h };
+      }
+      if (best) return best;
     }
   } catch {}
   return null;

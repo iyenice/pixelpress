@@ -162,7 +162,6 @@ check('pngLossy', 'pngLossy');
 check('heicAlwaysConvert', 'heicAlwaysConvert');
 
 // ---------------- resize & metadata ----------------
-const RZ_UNIT = { long: 'px', width: 'px', height: 'px', percent: '%', mp: 'MP' };
 function paintRz() {
   const r = S.resize, off = r.mode === 'none';
   $('resizeMode').value = r.mode;
@@ -713,19 +712,19 @@ $('start').onclick = async () => {
   todo.forEach(({ f }) => { f.status = 'queued'; f.result = null; f.stage = ''; f.overwritten = isOverwrite; });
   render();
   const map = todo.map(({ i }) => i);
-  pending = map;
+  pending = map; curBid++;
   batch = { idxs: map.slice(), started: Date.now(), ended: null };
   paintStats();
   let batchRes = null;
   try {
-    batchRes = await API.compress({ files: todo.map(({ f }) => ({ path: f.path, size: f.size, rel: f.rel || '' })), opts, outRoot });
+    batchRes = await API.compress({ files: todo.map(({ f }) => ({ path: f.path, size: f.size, rel: f.rel || '' })), opts, outRoot, bid: curBid });
   } catch (e) {
     alert('Optimization failed: ' + String((e && e.message) || e));
   } finally {
     running = false; $('cancel').hidden = true; $('cancel').disabled = false;
     // apply the final state of any file whose last progress message has not arrived yet
     const finals = batchRes && Array.isArray(batchRes.results) ? batchRes.results : [];
-    finals.forEach((d) => { if (d && typeof d.idx === 'number') applyProgress(d); });
+    finals.forEach((d) => { if (d && typeof d.idx === 'number') applyProgress({ ...d, bid: curBid }); });
     pending = [];
     files.forEach((f) => { if (f.status === 'working') { f.status = 'queued'; f.stage = ''; } });
     finishBatch(batchRes && batchRes.undoable);
@@ -781,8 +780,10 @@ $('undo').onclick = async () => {
 };
 refreshUndo();
 let pending = [];
+let curBid = 0; // number of the running batch; messages of an earlier batch are ignored
 function applyProgress(d) {
   if (!d || typeof d.idx !== 'number') return;
+  if (d.bid != null && d.bid !== curBid) return;
   const i = pending[d.idx]; const f = files[i]; if (!f) return;
   // a late 'working' message must not undo a file that has already finished
   if (d.status === 'working' && (f.status === 'done' || f.status === 'error')) return;

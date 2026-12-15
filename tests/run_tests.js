@@ -277,6 +277,19 @@ const OPTS = { mode: 'smart', speed: 'balanced', target: 80, formats: { jpegli: 
     check('robust', 'decoder message classes', m.jpegCheckResult({ code: 2, err: 'Corrupt JPEG data: bad Huffman code' }) === 'damaged' && m.jpegCheckResult({ code: 2, err: 'Premature end of JPEG file' }) === 'truncated' && m.jpegCheckResult({ code: 2, err: 'Corrupt JPEG data: 3 extraneous bytes before marker 0xd9' }) === 'damaged' && m.jpegCheckResult({ code: 0, err: '' }) === 'ok');
     const empty = mk('empty.jpg', (p) => fs.writeFileSync(p, Buffer.alloc(0)));
     r = await run1(empty); check('robust', 'empty file gives a clean error', !r.ok && /Empty/.test(r.error), r.error);
+    // Quality gate: when the search cannot reach the target, the result below the target is never
+    // saved in place of the original, and a note about the photo never turns that into an error.
+    const gps = path.join(CORPUS, 'nikon_gps.jpg');
+    r = await run1(gps, { speed: 'fast', grainMin: 0.9999, minSavings: 0 });
+    check('robust', 'below-target result is not saved (original kept)', r.ok && (r.keptOriginal || r.lossless) && (!r.winner || r.lossless) && (r.errors || []).some((e) => /below the quality target - rejected/.test(e)), r.error || (r.errors || []).join(';'));
+    r = await run1(gps, { speed: 'fast', grainMin: 0.9999, minSavings: 0, metadata: 'none' });
+    check('robust', 'below-target result with metadata removal: original repacked, not an error', r.ok && r.lossless && (r.errors || []).some((e) => /Metadata removed/.test(e)), r.error || (r.errors || []).join(';'));
+    r = await run1(gps, { speed: 'fast', grainMin: 0.9999, minSavings: 0, resize: { mode: 'percent', value: 50 } });
+    check('robust', 'below-target result is used only when a new file is needed (resize), and says so', r.ok && !r.keptOriginal && (r.errors || []).some((e) => /below the quality target .*used because a new file was needed/.test(e)), r.error || (r.errors || []).join(';'));
+    process.env.PIXELPRESS_MAX_MP = '5'; // pretend a small PC: a 12 MP HEIC is then too large to decode here
+    r = await run1(path.join(CORPUS, 'heic_12mp.heic'));
+    delete process.env.PIXELPRESS_MAX_MP;
+    check('robust', 'picture too large for this PC is refused cleanly (no crash, original untouched)', !r.ok && /Too large to process safely/.test(r.error), r.error);
     check('robust', 'no temp folders left behind', tmpCount() <= t0, `${t0} -> ${tmpCount()}`);
     fs.rmSync(td, { recursive: true, force: true });
   }

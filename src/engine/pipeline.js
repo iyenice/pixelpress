@@ -153,10 +153,23 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     try { b = await buildCandidates(file, opts, onStage); }
     catch (e) { if (e.keepLossless) return await keepOrRepack([e.message]); throw e; }
     tmp = b.tmp;
-    const { candidates, errors, winner, ext } = b;
+    const { candidates, ext } = b;
+    const failures = b.errors; // encoder failures and rejected results only
+    const errors = [...b.errors, ...(b.notes || [])]; // everything shown with the result
+    let { winner } = b;
     const summary = summarize(candidates);
+    // A resized picture, or one whose metadata was removed and that cannot be repacked losslessly
+    // (HEIC, WebP, TIFF, PNG), is always written: keeping the original would undo what was asked.
+    const jpegSource = !b.ctx.isHeic && /\.(jpe?g|jfif)$/i.test(ext);
+    const forceConvert = (b.ctx.isHeic && opts.heicAlwaysConvert) || !!b.ctx.resized || (!!b.ctx.metaStripped && !jpegSource);
+    // The search ran out of tries without meeting the quality target: never save that result in
+    // place of the original. It is only used when a new file is required (resize, metadata), and then said so.
+    if (winner && winner.belowTarget && !winner.lossless) {
+      if (forceConvert) errors.push(`${winner.label} ${winner.setting}: below the quality target (score ${winner.score != null ? (+winner.score).toFixed(1) : '?'}) - used because a new file was needed`);
+      else { const m = `${winner.label} ${winner.setting}: below the quality target - rejected`; failures.push(m); errors.push(m); winner = null; }
+    }
     if (!winner) {
-      if (!errors.length || errors.every((x) => /skipped/.test(x))) {
+      if (!failures.length || failures.every((x) => /skipped/.test(x))) {
         // Nothing applicable (e.g. transparent HEIC with JPEG-only output): keep the original untouched.
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
         const note = ['No enabled format supports this image (transparency) - original kept'];
@@ -166,7 +179,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
       }
       // Every result was turned down by a quality check (nothing failed technically): the photo
       // cannot be made smaller at this quality, so keep it - that is a result, not an error.
-      if (errors.length && errors.every((x) => /- rejected$|skipped/.test(x))) {
+      if (failures.length && failures.every((x) => /- rejected$|skipped/.test(x))) {
         const note = ['No result passed the quality check at this target - original kept', ...errors];
         if (!b.ctx.isHeic && sniffExt(ext)) return await keepOrRepack(note, {}, summary, ext.toLowerCase() === '.jfif' ? '.jpg' : ext);
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
@@ -174,7 +187,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
         const dest = await copyKeptOriginal(src, ext, opts, outRoot);
         return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
       }
-      return { ok: false, error: errors.join(' | '), candidates: summary };
+      return { ok: false, error: failures.filter((x) => !/- rejected$|skipped/.test(x)).join(' | ') || errors.join(' | '), candidates: summary };
     }
 
     let keptOriginal = false;
@@ -184,10 +197,6 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     const sameExt = (winner.ext === '.jpg' && /\.jpe?g$/i.test(src)) || (winner.ext === '.png' && /\.png$/i.test(src));
     let outExt = sameExt ? path.extname(src) : winner.ext;
     let newSize = winner.size;
-    const jpegSource = !b.ctx.isHeic && /\.(jpe?g|jfif)$/i.test(ext);
-    // A resized picture, or one whose metadata was removed and that cannot be repacked losslessly
-    // (HEIC, WebP, TIFF, PNG), is always written: keeping the original would undo what was asked.
-    const forceConvert = (b.ctx.isHeic && opts.heicAlwaysConvert) || !!b.ctx.resized || (!!b.ctx.metaStripped && !jpegSource);
     const minSave = Math.max(0, opts.minSavings ?? 5) / 100;
     if (newSize > file.size * (1 - minSave) && !forceConvert) {
       errors.push(newSize < file.size ? `Saving under ${Math.round(minSave * 100)}% - original kept` : 'Already as small as it can get at this quality - original kept');
@@ -250,20 +259,26 @@ async function runBatchNow(files, opts, outRoot, send) {
     while (!cancelFlag && i < files.length) {
       const idx = i++;
       send({ idx, status: 'working', stage: 'starting' });
-      const r = await compressOne(files[idx], opts, outRoot, (stage) => send({ idx, status: 'working', stage }));
+      const r = await compressOne(files[idx], opts, outRoot, (stage) => send({ idx, status: 'working', stage }))
+        .catch((e) => ({ ok: false, error: friendlyError(e) })); // one file's surprise never stops the batch
       if (cancelFlag && !r.ok) { results[idx] = { idx, status: 'queued' }; send(results[idx]); continue; } // stopped by Cancel, nothing was changed
       if (!r.ok) logLine(`${files[idx].path}: ${r.error}`);
       results[idx] = { idx, status: r.ok ? 'done' : 'error', ...r };
       send(results[idx]);
     }
   }
+  let entries = [];
   try { await Promise.all(Array.from({ length: workers }, worker)); }
-  finally { await flushDates(); clearDateQueue(); }
-  journalEnd();
+  finally {
+    // Also when something unexpected stopped the batch: dates set, journal closed, and every
+    // file already changed stays undoable.
+    await flushDates().catch(() => {}); clearDateQueue();
+    journalEnd();
+    entries = takeUndoLog();
+    if (entries.length) saveUndo({ when: started, mode: opts.outputMode, entries });
+  }
   const ms = Date.now() - started;
   logLine(`batch: ${files.length} files, ${opts.speed}, ${workers} jobs, ${(ms / 1000).toFixed(1)} s (${Math.round(ms / Math.max(1, files.length))} ms/photo), tools ${JSON.stringify(getProfile())}`);
-  const entries = takeUndoLog();
-  if (entries.length) saveUndo({ when: started, mode: opts.outputMode, entries });
   return { cancelled: cancelFlag, undoable: entries.length, results };
 }
 

@@ -129,7 +129,7 @@ ipcMain.handle('cancel', () => pipeline.cancelBatch());
 ipcMain.handle('cpu-count', () => os.cpus().length);
 
 // ---------------------------------------------------------------- About
-const REPO_URL = 'https://github.com/iyenice/PixelPress';
+const REPO_URL = 'https://github.com/iyenice/pixelpress';
 function dataFolder() {
   const p = portable.portableState();
   return p.portable ? p.dataDir : app.getPath('userData');
@@ -161,14 +161,14 @@ ipcMain.handle('analyze', async (e, { file, opts, prevId }) => {
     try { const buf = Buffer.alloc(256 * 1024); const { bytesRead } = await fd.read(buf, 0, buf.length, 0); head = buf.subarray(0, bytesRead); }
     finally { await fd.close(); }
   } catch {}
-  const got = await runtime.memAcquire(media.memEstimate(head && media.imageDims(head), opts.speed));
+  const got = await runtime.memAcquire(media.memEstimate(head && (media.imageDims(head) || require('./engine/inputs').foreignDims(head)), opts.speed));
   try {
     const b = await codecs.buildCandidates(file, opts, (stage) => { if (!e.sender.isDestroyed()) e.sender.send('analyze-progress', { id, stage }); });
     const s = { tmp: b.tmp, src: file.path, size: file.size, ext: b.ext, candidates: b.candidates, dims: b.ctx.dims };
     sessions.set(id, s);
     const cands = [];
     for (const c of b.candidates) cands.push({ ...codecs.summarize([c])[0], preview: await previewPath(s, c) });
-    return { ok: true, id, candidates: cands, winnerKey: b.winner ? b.winner.key : null, errors: b.errors, original: path.join(b.tmp, b.ctx.inName) };
+    return { ok: true, id, candidates: cands, winnerKey: b.winner ? b.winner.key : null, errors: [...b.errors, ...(b.notes || [])], original: path.join(b.tmp, b.ctx.inName) };
   } catch (err) {
     return { ok: false, id, error: String(err.message || err) };
   } finally {
@@ -204,7 +204,9 @@ ipcMain.handle('save-candidate', async (_e, { id, key, mode, opts, outRoot }) =>
 });
 
 ipcMain.handle('drop-session', (_e, id) => dropSession(id));
-ipcMain.handle('compress', (e, { files, opts, outRoot }) => pipeline.runBatch(files, opts, outRoot, (d) => { if (!e.sender.isDestroyed()) e.sender.send('progress', d); }));
+// bid: the window's batch number, echoed on every progress message so a late message of an
+// earlier batch can never be applied to a row of the next one.
+ipcMain.handle('compress', (e, { files, opts, outRoot, bid }) => pipeline.runBatch(files, opts, outRoot, (d) => { if (!e.sender.isDestroyed()) e.sender.send('progress', { ...d, bid }); }));
 ipcMain.handle('undo-info', () => safety.undoInfo());
 ipcMain.handle('undo-last', () => safety.undoLastBatch());
 

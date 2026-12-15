@@ -2,7 +2,7 @@
 
 A photo compressor for Windows. It makes JPEG, HEIC, WebP and TIFF photos from phones and cameras much smaller at the same resolution, keeps them looking the same, and keeps their metadata. Batch or single image, no installation.
 
-**Download:** [PixelPress for Windows (x64)](https://github.com/iyenice/PixelPress/releases/latest). Unzip it anywhere and run `PixelPress.exe`; nothing is installed and settings stay in the `data` folder next to it. To build it yourself, see **Building** below.
+**Download:** [PixelPress for Windows (x64)](https://github.com/iyenice/pixelpress/releases/latest). Unzip it anywhere and run `PixelPress.exe`; nothing is installed and settings stay in the `data` folder next to it. To build it yourself, see **Building** below.
 
 ## What it does
 

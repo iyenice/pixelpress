@@ -3,7 +3,7 @@ PixelPress 1.0.0 - perceptual photo compressor for Windows
 
 Makes JPEG, HEIC, WebP and TIFF photos smaller at the same resolution while keeping them visually
 the same, with their camera data, colour profile, HDR layer and file dates.
-Made by Ilker Yenice. MIT licence. Source: https://github.com/iyenice/PixelPress
+Made by Ilker Yenice. MIT licence. Source: https://github.com/iyenice/pixelpress
 
 Start
 - Unzip anywhere and double-click PixelPress.exe. No installation.

@@ -50,8 +50,23 @@ const {
 } = require('./media');
 const {
   WEBP_EXT, TIFF_EXT, resizeTarget, resample, metaPolicy, applyMetaPolicy, minimalExifTiff, exifSetDims, exifSegOf, xmpSegOf,
-  rewriteJpegMeta, decodeWebp, decodeTiff,
+  rewriteJpegMeta, decodeWebp, decodeTiff, foreignDims,
 } = require('./inputs');
+
+// ---------------------------------------------------------------- memory guard
+// Some steps hold the whole picture in this process (HEIC/WebP/TIFF decoding, rotating or resizing
+// a JPEG, the crop check): about 25 bytes per pixel were measured. A picture too large for this PC
+// would end the whole app, so it is refused instead (its original stays untouched).
+function inProcessLimitMP() {
+  const env = Number(process.env.PIXELPRESS_MAX_MP);
+  if (Number.isFinite(env) && env > 0) return env;
+  return Math.max(60, Math.min(400, Math.floor((os.totalmem() * 0.45) / 25 / 1e6)));
+}
+function assertDecodable(dims) {
+  if (!dims || !(dims.w > 0) || !(dims.h > 0)) return;
+  const mp = (dims.w * dims.h) / 1e6, lim = inProcessLimitMP();
+  if (mp > lim) throw new Error(`Too large to process safely on this PC (${Math.round(mp)} MP, limit ${lim} MP with this much memory) - skipped, original untouched`);
+}
 
 // ---------------------------------------------------------------- quality presets
 // target: SSIMULACRA2 score. baMax: Butteraugli max-norm limit (final validation).
@@ -75,7 +90,8 @@ const SPEED = {
 
 /** Decode with Chromium (nativeImage) and write a binary PPM for MozJPEG,
  *  whose old cjpeg build only reads PPM/BMP/Targa. */
-async function writePPM(srcInTmp, ppmPath) {
+async function writePPM(srcInTmp, ppmPath, dims) {
+  assertDecodable(dims);
   const img = nativeImage.createFromPath(srcInTmp);
   if (img.isEmpty()) throw new Error('decode failed');
   const { width, height } = img.getSize();
@@ -211,7 +227,7 @@ const ENCODERS = {
     // decode to PPM. HEIC: exact pixels from the HEIC decoder. EXIF/ICC are transplanted after.
     prepare: async (ctx) => {
       if (ctx.ppm || ctx.isJpeg) return;
-      if (!fs.existsSync(path.join(ctx.tmp, 'src.ppm'))) await writePPM(path.join(ctx.tmp, ctx.inName), path.join(ctx.tmp, 'src.ppm'));
+      if (!fs.existsSync(path.join(ctx.tmp, 'src.ppm'))) await writePPM(path.join(ctx.tmp, ctx.inName), path.join(ctx.tmp, 'src.ppm'), ctx.dims);
       ctx.ppm = 'src.ppm';
     },
     encode: (ctx, k, out) => {
@@ -222,7 +238,7 @@ const ENCODERS = {
       if (ctx.isJpeg && !ctx.ppm) {
         return go(ctx.inName).then(async (r) => {
           if (r.code === 0 && fs.existsSync(path.join(ctx.tmp, out))) return r;
-          await writePPM(path.join(ctx.tmp, ctx.inName), path.join(ctx.tmp, 'src.ppm'));
+          await writePPM(path.join(ctx.tmp, ctx.inName), path.join(ctx.tmp, 'src.ppm'), ctx.dims);
           ctx.ppm = 'src.ppm';
           return go(ctx.ppm);
         });
@@ -299,6 +315,7 @@ const PROXY = { gx: 4, gy: 4, tile: 384, bias: 0.9, minMP: 8 };
 async function buildProxy(ctx) {
   const d = ctx.dims;
   if (!d || (d.w * d.h) / 1e6 < PROXY.minMP || ctx.opts.proxy === false || !(ctx.isJpeg || ctx.isHeic || ctx.rotated)) return null;
+  if ((d.w * d.h) / 1e6 > inProcessLimitMP()) return null; // the crop check is optional: skip it
   let pnm = ctx.ppm;
   if (!pnm) {
     const r = await slotted(1, () => run('djpeg', ['-outfile', 'dec.pnm', ctx.inName], ctx.tmp));
@@ -530,6 +547,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
   }
   if (isHeic) {
+    assertDecodable(kind === 'heic' ? imageDims(head) : foreignDims(head));
     onStage(kind === 'webp' ? 'Decoding WebP' : kind === 'tiff' ? 'Decoding TIFF' : 'Decoding HEIC');
     let raw = kind === 'webp' ? await decodeWebp(head, tmp) : kind === 'tiff' ? await decodeTiff(head) : await heic.heicDecode(head);
     if (raw.pages > 1) note(`TIFF with ${raw.pages} pages - only the largest picture was converted`);
@@ -646,6 +664,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
           if (!rotatedFast) await fsp.rm(rotPath, { force: true }).catch(() => {});
         }
         if (!rotatedFast) {
+          assertDecodable(ctx.dims);
           const d = await slotted(1, () => run('djpeg', ['-outfile', 'raw.pnm', ctx.inName], tmp));
           if ((d.code === 0 || jpegCheckResult(d) === 'quirk') && fs.existsSync(path.join(tmp, 'raw.pnm'))) {
             try {
@@ -680,6 +699,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
   }
   if (ctx.isJpeg && (jpegNeedsDecode(head) || ctx.quirk)) {
+    assertDecodable(ctx.dims);
     const d = await slotted(1, () => run('djpeg', ['-outfile', 'dec.pnm', ctx.inName], tmp));
     if (d.code !== 0 && jpegCheckResult(d) !== 'quirk') throw new Error('Could not decode this JPEG variant');
     const raw = readPnm(await fsp.readFile(path.join(tmp, 'dec.pnm')));
@@ -702,7 +722,6 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
   const fmts = opts.formats;
   const candidates = [];
   const errors = [];
-  const errors0 = errors;
   if (ctx.metaStripped) note(pol === 'none' ? 'Metadata removed (colour profile kept)' : (!isJpeg && !isHeic ? 'Location found - all metadata removed from this PNG (it cannot be removed on its own there)' : 'Location data removed'));
   if (ctx.resized && ctx.dims) note(`Resized to ${ctx.dims.w} x ${ctx.dims.h}`);
   ctx.scorer = new Scorer(tmp, ctx.inName);
@@ -713,7 +732,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     ctx.graphic = true;
     ctx.gates = qualityGates({ ...opts, target: Math.max(opts.target, 88) });
     ctx.opts = { ...ctx.opts, chroma444: true };
-    errors0.push('Screenshot or graphic detected - stricter quality and full colour detail used');
+    note('Screenshot or graphic detected - stricter quality and full colour detail used');
   }
   try {
     for (const [key, L] of Object.entries(LOSSLESS)) {
@@ -805,7 +824,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
 
     // Final validation of the pick with Butteraugli (the slow metric runs once per image).
     if (winner && !winner.lossless && ctx.speed.butteraugli && winner.ba == null) {
-      for (let attempt = 0; attempt < 3 && winner; attempt++) {
+      for (let attempt = 0; attempt < 4 && winner; attempt++) {
         if (winner.lossless || winner.ba != null) break;
         onStage(`Validating ${winner.label}`);
         const enc = ENCODERS[winner.key];
@@ -839,10 +858,16 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
           candidates.push(c2); winner = c2;
         }
       }
+      // Never hand back a lossy result that has not passed this check.
+      if (winner && !winner.lossless && winner.ba == null) {
+        errors.push(`${winner.label} ${winner.setting}: could not be validated - rejected`);
+        winner.rejected = true; winner = null;
+      }
     }
     candidates.sort((a, b) => a.size - b.size);
-    if (ctx.notes) errors.push(...ctx.notes);
-    return { ctx, tmp, ext, candidates: candidates.filter((c) => !c.rejected), errors, winner };
+    // errors: encoder failures and rejected results; notes: information about the photo
+    // (kept apart so a note can never turn "original kept" into a failure)
+    return { ctx, tmp, ext, candidates: candidates.filter((c) => !c.rejected), errors, notes: ctx.notes || [], winner };
   } finally {
     await ctx.scorer.close();
     if (pctx) await pctx.scorer.close();
@@ -904,6 +929,7 @@ module.exports = {
   PROXY,
   LOSSLESS_WIN,
   qualityGates,
+  inProcessLimitMP,
   Scorer,
   jpegliProgLevel,
   writePPM,

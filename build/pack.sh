@@ -63,6 +63,11 @@ mkdir -p "$APP_DIR"
 "$PYTHON" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ELECTRON_ZIP" "$APP_DIR"
 mv "$APP_DIR/electron.exe" "$APP_DIR/${APP_NAME}.exe"
 rm -f "$APP_DIR/resources/default_app.asar"
+# The app is English only: keep Chromium's en-US strings and drop the other 55 languages
+# (about 50 MB unpacked, 12 MB in the zip). Set KEEP_LOCALES=1 to keep them all.
+if [ "${KEEP_LOCALES:-0}" != "1" ] && [ -d "$APP_DIR/locales" ]; then
+  find "$APP_DIR/locales" -type f ! -name 'en-US.pak' -delete
+fi
 
 # Stage src/ recursively (including src/engine/ submodules), package.json, and production node_modules only.
 cp -R "$REPO_ROOT/src" "$STAGE_DIR/src"

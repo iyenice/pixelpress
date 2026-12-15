@@ -6,7 +6,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const { run, slotted } = require('./runtime');
-const { segIs, jpegSegments, jpegEnd, iccSegments, orientPixels, ISO_GAINMAP } = require('./media');
+const { segIs, jpegSegments, jpegEnd, orientPixels, ISO_GAINMAP } = require('./media');
 const heic = require('../heic');
 
 const WEBP_EXT = new Set(['.webp']);
