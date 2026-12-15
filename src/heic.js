@@ -61,7 +61,7 @@ function readUIntN(buf, off, n, end = buf.length) {
 
 /** Returns { icc: Buffer|null, exif: Buffer|null (TIFF header onward) } */
 function heifMetadata(buf) {
-  const res = { icc: null, exif: null };
+  const res = { icc: null, exif: null, dims: null, bits: 8 };
   try {
     if (!buf) return res;
     if (!Buffer.isBuffer(buf)) {
@@ -240,6 +240,18 @@ function heifMetadata(buf) {
         }
       }
       const first = assoc ? assoc.map((i) => props[i - 1]).filter(Boolean) : [];
+      // The primary picture's own size ('ispe') and bit depth ('pixi'). For a grid image this is the
+      // full picture, not one tile; thumbnails and depth/alpha maps are other items and are ignored.
+      for (const pbox of first) {
+        if (pbox.type === 'ispe' && pbox.end - pbox.body >= 12) {
+          const w = buf.readUInt32BE(pbox.body + 4), h = buf.readUInt32BE(pbox.body + 8);
+          if (w > 0 && h > 0) res.dims = { w, h };
+        } else if (pbox.type === 'pixi' && pbox.end - pbox.body >= 6) {
+          const nc = buf[pbox.body + 4];
+          let b = 8; for (let j = 0; j < nc && pbox.body + 5 + j < pbox.end; j++) b = Math.max(b, buf[pbox.body + 5 + j]);
+          res.bits = b;
+        }
+      }
       // Primary first; otherwise any colr in the container (grid tiles often carry it).
       for (const pbox of [...first, ...props]) {
         if (pbox.type !== 'colr' || pbox.end - pbox.body <= 4) continue;

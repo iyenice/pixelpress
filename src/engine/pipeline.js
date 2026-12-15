@@ -32,6 +32,7 @@ const {
   buildCandidates,
   summarize,
   losslessRepack,
+  qualityProblem,
 } = require('./codecs');
 const {
   BACKUP_DIR,
@@ -158,15 +159,21 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     const errors = [...b.errors, ...(b.notes || [])]; // everything shown with the result
     let { winner } = b;
     const summary = summarize(candidates);
-    // A resized picture, or one whose metadata was removed and that cannot be repacked losslessly
-    // (HEIC, WebP, TIFF, PNG), is always written: keeping the original would undo what was asked.
+    // A resize, or removing metadata from a picture that cannot be repacked losslessly (HEIC, WebP,
+    // TIFF, PNG), needs a new file: keeping the original would silently undo what was asked.
     const jpegSource = !b.ctx.isHeic && /\.(jpe?g|jfif)$/i.test(ext);
-    const forceConvert = (b.ctx.isHeic && opts.heicAlwaysConvert) || !!b.ctx.resized || (!!b.ctx.metaStripped && !jpegSource);
-    // The search ran out of tries without meeting the quality target: never save that result in
-    // place of the original. It is only used when a new file is required (resize, metadata), and then said so.
-    if (winner && winner.belowTarget && !winner.lossless) {
-      if (forceConvert) errors.push(`${winner.label} ${winner.setting}: below the quality target (score ${winner.score != null ? (+winner.score).toFixed(1) : '?'}) - used because a new file was needed`);
-      else { const m = `${winner.label} ${winner.setting}: below the quality target - rejected`; failures.push(m); errors.push(m); winner = null; }
+    const needNew = !!b.ctx.resized || (!!b.ctx.metaStripped && !jpegSource);
+    const forceConvert = needNew || (b.ctx.isHeic && opts.heicAlwaysConvert);
+    // The selected quality is never lowered: a lossy result is saved only if its own file passed
+    // every check at full size (search exhausted, missing or invalid measurement -> rejected).
+    const problem = winner && qualityProblem(winner, b.ctx);
+    if (problem || (winner && !winner.lossless && !fs.existsSync(path.join(tmp, winner.file)))) {
+      const m = `${winner.label} ${winner.setting}: ${problem || 'result file missing'} - rejected`;
+      failures.push(m); errors.push(m); winner = null;
+    }
+    if (!winner && needNew && failures.length && failures.every((x) => /- rejected$|skipped/.test(x))) {
+      const what = b.ctx.resized ? 'Not resized' : 'Metadata not removed';
+      return { ok: false, error: `${what}: no result reached the selected quality - original left untouched`, candidates: summary };
     }
     if (!winner) {
       if (!failures.length || failures.every((x) => /skipped/.test(x))) {
@@ -245,7 +252,7 @@ function runBatch(files, opts, outRoot, send) {
 async function runBatchNow(files, opts, outRoot, send) {
   cancelFlag = false;
   clearReservedPaths();
-  journalStart(files.length);
+  journalStart(files.length, opts.outputMode);
   initUndoLog();
   initDateQueue();
   resetProfile();
@@ -273,9 +280,9 @@ async function runBatchNow(files, opts, outRoot, send) {
     // Also when something unexpected stopped the batch: dates set, journal closed, and every
     // file already changed stays undoable.
     await flushDates().catch(() => {}); clearDateQueue();
-    journalEnd();
     entries = takeUndoLog();
-    if (entries.length) saveUndo({ when: started, mode: opts.outputMode, entries });
+    // the journal (which also holds the undo entries) is removed only after the record is saved
+    journalEnd(!!entries.length && !saveUndo({ when: started, mode: opts.outputMode, entries }));
   }
   const ms = Date.now() - started;
   logLine(`batch: ${files.length} files, ${opts.speed}, ${workers} jobs, ${(ms / 1000).toFixed(1)} s (${Math.round(ms / Math.max(1, files.length))} ms/photo), tools ${JSON.stringify(getProfile())}`);

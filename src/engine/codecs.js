@@ -17,6 +17,8 @@ const {
   slotted,
   mkWorkDir,
   sha256File,
+  memGuard,
+  inProcessNeed,
 } = require('./runtime');
 const {
   HEIC_EXT,
@@ -53,21 +55,6 @@ const {
   rewriteJpegMeta, decodeWebp, decodeTiff, foreignDims,
 } = require('./inputs');
 
-// ---------------------------------------------------------------- memory guard
-// Some steps hold the whole picture in this process (HEIC/WebP/TIFF decoding, rotating or resizing
-// a JPEG, the crop check): about 25 bytes per pixel were measured. A picture too large for this PC
-// would end the whole app, so it is refused instead (its original stays untouched).
-function inProcessLimitMP() {
-  const env = Number(process.env.PIXELPRESS_MAX_MP);
-  if (Number.isFinite(env) && env > 0) return env;
-  return Math.max(60, Math.min(400, Math.floor((os.totalmem() * 0.45) / 25 / 1e6)));
-}
-function assertDecodable(dims) {
-  if (!dims || !(dims.w > 0) || !(dims.h > 0)) return;
-  const mp = (dims.w * dims.h) / 1e6, lim = inProcessLimitMP();
-  if (mp > lim) throw new Error(`Too large to process safely on this PC (${Math.round(mp)} MP, limit ${lim} MP with this much memory) - skipped, original untouched`);
-}
-
 // ---------------------------------------------------------------- quality presets
 // target: SSIMULACRA2 score. baMax: Butteraugli max-norm limit (final validation).
 // grainMin: 10th-percentile fraction of fine grain/texture energy kept in noisy tiles.
@@ -91,7 +78,7 @@ const SPEED = {
 /** Decode with Chromium (nativeImage) and write a binary PPM for MozJPEG,
  *  whose old cjpeg build only reads PPM/BMP/Targa. */
 async function writePPM(srcInTmp, ppmPath, dims) {
-  assertDecodable(dims);
+  await memGuard(dims, 4);
   const img = nativeImage.createFromPath(srcInTmp);
   if (img.isEmpty()) throw new Error('decode failed');
   const { width, height } = img.getSize();
@@ -315,7 +302,7 @@ const PROXY = { gx: 4, gy: 4, tile: 384, bias: 0.9, minMP: 8 };
 async function buildProxy(ctx) {
   const d = ctx.dims;
   if (!d || (d.w * d.h) / 1e6 < PROXY.minMP || ctx.opts.proxy === false || !(ctx.isJpeg || ctx.isHeic || ctx.rotated)) return null;
-  if ((d.w * d.h) / 1e6 > inProcessLimitMP()) return null; // the crop check is optional: skip it
+  if (inProcessNeed(d) > os.totalmem() * 0.3 || os.freemem() < inProcessNeed(d) * 1.5) return null; // the crop check is optional: skip it
   let pnm = ctx.ppm;
   if (!pnm) {
     const r = await slotted(1, () => run('djpeg', ['-outfile', 'dec.pnm', ctx.inName], ctx.tmp));
@@ -364,6 +351,25 @@ async function encodeFull(ctx, key, k, onStage, tag = '') {
     key, label: enc.label, ext: enc.ext, family: enc.family, file: out, size: (await fsp.stat(path.join(ctx.tmp, out))).size,
     score: null, setting: enc.show(k), k, belowTarget: false, probes: 1, unverified: true,
   };
+}
+
+/** Why a lossy result may not be saved, or null when it meets the selected quality.
+ *  The last word before anything is written: the measured file must have passed every check of
+ *  the chosen speed at its full size. Instant measures nothing by design (fixed setting). */
+function qualityProblem(c, ctx) {
+  if (!c || c.lossless) return null;
+  const g = ctx.gates, sp = ctx.speed || {};
+  if (sp.oneShot && c.score == null) return null;
+  if (c.belowTarget) return 'below the quality target';
+  if (c.unverified) return 'not measured on the full photo';
+  if (typeof c.score !== 'number' || !Number.isFinite(c.score)) return 'quality measurement missing or invalid';
+  if (c.score < g.target) return `below the quality target (${c.score.toFixed(1)} < ${g.target})`;
+  if (c.grain != null && (!Number.isFinite(c.grain) || c.grain < g.grainMin)) return 'fine detail below the threshold';
+  if (sp.butteraugli) {
+    if (c.ba == null || Number.isNaN(c.ba)) return 'not validated';
+    if (c.ba >= 0 && c.ba > g.baMax) return 'Butteraugli over the limit';
+  }
+  return null;
 }
 
 /** Full-photo check of a crop-chosen candidate (one scorer call, with Butteraugli when the mode
@@ -547,7 +553,9 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
   }
   if (isHeic) {
-    assertDecodable(kind === 'heic' ? imageDims(head) : foreignDims(head));
+    if (kind === 'heic') { const hm = heic.heifMetadata(head); await memGuard(hm.dims || imageDims(head), hm.bits > 8 ? 8 : 4); }
+    else if (kind === 'webp') await memGuard(foreignDims(head), 4);
+    // TIFF: checked in decodeTiff, once the page to convert and its sample size are known
     onStage(kind === 'webp' ? 'Decoding WebP' : kind === 'tiff' ? 'Decoding TIFF' : 'Decoding HEIC');
     let raw = kind === 'webp' ? await decodeWebp(head, tmp) : kind === 'tiff' ? await decodeTiff(head) : await heic.heicDecode(head);
     if (raw.pages > 1) note(`TIFF with ${raw.pages} pages - only the largest picture was converted`);
@@ -664,7 +672,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
           if (!rotatedFast) await fsp.rm(rotPath, { force: true }).catch(() => {});
         }
         if (!rotatedFast) {
-          assertDecodable(ctx.dims);
+          await memGuard(ctx.dims, 3);
           const d = await slotted(1, () => run('djpeg', ['-outfile', 'raw.pnm', ctx.inName], tmp));
           if ((d.code === 0 || jpegCheckResult(d) === 'quirk') && fs.existsSync(path.join(tmp, 'raw.pnm'))) {
             try {
@@ -699,7 +707,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
   }
   if (ctx.isJpeg && (jpegNeedsDecode(head) || ctx.quirk)) {
-    assertDecodable(ctx.dims);
+    await memGuard(ctx.dims, 3);
     const d = await slotted(1, () => run('djpeg', ['-outfile', 'dec.pnm', ctx.inName], tmp));
     if (d.code !== 0 && jpegCheckResult(d) !== 'quirk') throw new Error('Could not decode this JPEG variant');
     const raw = readPnm(await fsp.readFile(path.join(tmp, 'dec.pnm')));
@@ -929,7 +937,6 @@ module.exports = {
   PROXY,
   LOSSLESS_WIN,
   qualityGates,
-  inProcessLimitMP,
   Scorer,
   jpegliProgLevel,
   writePPM,
@@ -937,6 +944,7 @@ module.exports = {
   buildProxy,
   encodeFull,
   verifyFull,
+  qualityProblem,
   searchEncoder,
   pickWinner,
   buildCandidates,

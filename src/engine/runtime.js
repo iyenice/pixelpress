@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 const crypto = require('crypto');
 
 const APP_VERSION = (() => {
-  try { return require('../../package.json').version; } catch { return '1.0.0'; }
+  try { return require('../../package.json').version; } catch { return '1.0.1'; }
 })();
 
 const NULDEV = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -105,6 +105,39 @@ async function slotted(n, fn) {
   finally { release(n); }
 }
 
+// ---------------------------------------------------------------- in-process memory guard
+// Some steps hold a whole picture in this process: decoding HEIC/WebP/TIFF, rotating or resizing a
+// JPEG, the crop check. Measured: the decoded samples plus about 22 bytes per pixel of working
+// copies (RGBA, resampling, PNG encoding). Running out of memory here would end the whole app, so:
+//  - a picture that can never fit on this PC (over 60 % of its memory) is refused at once;
+//  - otherwise the job waits (up to a minute) until enough memory is free - other photos of the
+//    batch finish first, so workers are reduced automatically - and only then refuses.
+// The original is always left untouched.
+const WORK_BYTES_PER_PX = 22;
+function inProcessNeed(dims, sampleBytesPerPx = 3) {
+  if (!dims) return 0;
+  return dims.w * dims.h * (sampleBytesPerPx + WORK_BYTES_PER_PX);
+}
+const gb = (b) => (b / 1e9).toFixed(1);
+async function memGuard(dims, sampleBytesPerPx = 3, { waitMs = 60000 } = {}) {
+  if (!dims) return;
+  const { w, h } = dims;
+  if (!(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= 1e6 && h <= 1e6)) {
+    throw new Error('Invalid picture size in the file - skipped, original untouched');
+  }
+  const need = inProcessNeed(dims, sampleBytesPerPx), mp = (w * h) / 1e6;
+  const capMP = Number(process.env.PIXELPRESS_MAX_MP); // tests: pretend a smaller PC
+  const hard = os.totalmem() * 0.6;
+  if ((capMP > 0 && mp > capMP) || need > hard) {
+    throw new Error(`Too large to process safely on this PC (${Math.round(mp)} MP needs about ${gb(need)} GB; this PC has ${gb(os.totalmem())} GB) - skipped, original untouched`);
+  }
+  const enough = () => os.freemem() >= need * 1.1;
+  for (let t = 0; !enough() && t < waitMs; t += 1000) await new Promise((r) => setTimeout(r, 1000));
+  if (!enough()) {
+    throw new Error(`Not enough free memory right now (${Math.round(mp)} MP needs about ${gb(need)} GB, ${gb(os.freemem())} GB free) - skipped, original untouched; close other programs and run it again`);
+  }
+}
+
 function memAcquire(bytes) {
   bytes = Math.min(bytes, MEM.limit);
   return new Promise((res) => {
@@ -182,6 +215,8 @@ module.exports = {
   CHILDREN,
   SLOTS,
   MEM,
+  memGuard,
+  inProcessNeed,
   initRuntime,
   binDir,
   exe,

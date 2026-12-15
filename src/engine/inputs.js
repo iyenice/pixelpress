@@ -5,7 +5,7 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
-const { run, slotted } = require('./runtime');
+const { run, slotted, memGuard } = require('./runtime');
 const { segIs, jpegSegments, jpegEnd, orientPixels, ISO_GAINMAP } = require('./media');
 const heic = require('../heic');
 
@@ -502,6 +502,9 @@ async function decodeTiff(head) {
   if (fmt === 3 || bits > 16) throw new Error('TIFF with floating-point or 32-bit samples is not supported - original left untouched');
   const width = ifd.t256[0], height = ifd.t257[0];
   if (!(width > 0 && height > 0) || width * height > 400e6) throw new Error('TIFF: invalid or unsupported image dimensions');
+  // decoded samples of this page (up to 16 bits, up to 4 channels) plus the RGBA working copies
+  const spp = ifd.t277 ? ifd.t277[0] : (photometric === 2 ? 3 : 1);
+  await memGuard({ w: width, h: height }, Math.max(1, Math.ceil((spp * bits) / 8)));
   // every strip / tile must lie inside the file: a cut-off TIFF would otherwise decode to a partly empty picture
   const offs = ifd.t273 || ifd.t324 || [], lens = ifd.t279 || ifd.t325 || [];
   if (!offs.length || offs.length !== lens.length || offs.some((o, k) => !(o > 0) || o + lens[k] > head.length)) {

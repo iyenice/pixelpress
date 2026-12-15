@@ -184,27 +184,58 @@ async function flushDates() {
 const journalPath = () => process.env.PIXELPRESS_JOURNAL || (process.env.PIXELPRESS_TEST ? null : path.join(app.getPath('userData'), 'batch-journal.log'));
 let journalActive = false;
 
-function journalLog(o) { const p = journalPath(); if (!p || !journalActive) return; try { fs.appendFileSync(p, JSON.stringify({ t: Date.now(), ...o }) + '\n'); } catch {} }
-function journalStart(n) { const p = journalPath(); if (!p) return; journalActive = true; try { fs.writeFileSync(p, JSON.stringify({ t: Date.now(), ev: 'start', n }) + '\n'); } catch {} }
-function journalEnd() { journalActive = false; const p = journalPath(); if (p) try { fs.rmSync(p, { force: true }); } catch {} }
+// Each line is flushed to disk before the step it describes goes ahead, so a crash or power cut at
+// any point leaves enough to finish or undo the batch at the next start.
+function journalLog(o) {
+  const p = journalPath(); if (!p || !journalActive) return;
+  let fd = null;
+  try { fd = fs.openSync(p, 'a'); fs.writeSync(fd, JSON.stringify({ t: Date.now(), ...o }) + '\n'); fs.fsyncSync(fd); } catch {}
+  finally { if (fd != null) try { fs.closeSync(fd); } catch {} }
+}
+function journalStart(n, mode) {
+  const p = journalPath(); if (!p) return;
+  if (fs.existsSync(p)) recoverOneJournal(p); // a previous batch whose record could not be saved
+  journalActive = true;
+  try { fs.writeFileSync(p, JSON.stringify({ t: Date.now(), ev: 'start', n, mode }) + '\n'); } catch {}
+}
+function journalEnd(keepFile = false) { journalActive = false; const p = journalPath(); if (p && !keepFile) try { fs.rmSync(p, { force: true }); } catch {} }
 
 function recoverOneJournal(p) {
   if (!p || !fs.existsSync(p)) return null;
   let lines = [];
   try { lines = fs.readFileSync(p, 'utf8').trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch {}
-  const total = (lines.find((l) => l.ev === 'start') || {}).n || 0;
+  const start = lines.find((l) => l.ev === 'start') || {};
+  const total = start.n || 0;
   const done = new Set(lines.filter((l) => l.ev === 'done').map((l) => l.src));
-  const trashed = new Set(lines.filter((l) => l.ev === 'trashed').map((l) => l.src));
+  const trashedEv = new Map(lines.filter((l) => l.ev === 'trashed').map((l) => [l.src, l]));
   let finished = 0, removed = 0;
+  const finishedSrc = new Set();
   for (const l of lines.filter((x) => x.ev === 'part' && !done.has(x.src))) {
     if (!fs.existsSync(l.part)) continue;
     try {
-      if ((trashed.has(l.src) || l.overwrite) && !fs.existsSync(l.src)) { fs.renameSync(l.part, l.dest); finished++; } // original already in the Recycle Bin
-      else { fs.rmSync(l.part, { force: true }); removed++; }
-    } catch {}
+      // the original is already in the Recycle Bin / backup folder: the verified copy takes its place
+      if ((trashedEv.has(l.src) || l.overwrite) && !fs.existsSync(l.src)) { fs.renameSync(l.part, l.dest); finished++; finishedSrc.add(l.src); }
+      else { fs.rmSync(l.part, { force: true }); removed++; } // the original is still there: drop the copy
+    } catch {} // never delete a copy that could not be put in place
   }
-  try { fs.rmSync(p, { force: true }); } catch {}
-  return { total, done: done.size, finished, removed };
+  // Undo record of the interrupted batch: every recorded entry, plus files placed after their
+  // last record (crash between placing a file and recording it, or finished just above).
+  const entries = lines.filter((l) => l.ev === 'undo' && l.e).map((l) => l.e);
+  const have = new Set(entries.map((e) => e.dest));
+  for (const l of lines.filter((x) => x.ev === 'part')) {
+    if (have.has(l.dest) || !fs.existsSync(l.dest) || fs.existsSync(l.part)) continue;
+    let outSize = null; try { outSize = fs.statSync(l.dest).size; } catch {}
+    if (l.overwrite) { if (fs.existsSync(l.src) && l.src !== l.dest) continue; const tv = trashedEv.get(l.src); if (!tv && !finishedSrc.has(l.src)) continue; entries.push({ kind: 'replace', src: l.src, dest: l.dest, backup: (tv && tv.backup) || null, srcSize: l.srcSize, outSize }); }
+    else entries.push({ kind: 'output', dest: l.dest, outSize });
+    have.add(l.dest);
+  }
+  let undoSaved = false;
+  if (entries.length) {
+    undoSaved = saveUndo({ when: start.t || Date.now(), mode: entries.some((e) => e.kind === 'replace') ? 'overwrite' : (start.mode || 'folder'), entries, recovered: true });
+  }
+  // the journal goes only once its undo record is safely written
+  if (!entries.length || undoSaved) try { fs.rmSync(p, { force: true }); } catch {}
+  return { total, done: done.size, finished, removed, undoable: entries.length };
 }
 
 /** Returns a short report of an interrupted batch (GUI or stale CLI), or null. */
@@ -237,7 +268,7 @@ function journalRecover() {
 let undoLog = null; // entries of the running batch, written to last-batch.json when it ends
 function initUndoLog() { undoLog = []; }
 function takeUndoLog() { const entries = undoLog || []; undoLog = null; return entries; }
-function undoNote(e) { if (undoLog) undoLog.push({ t: Date.now(), ...e }); }
+function undoNote(e) { if (!undoLog) return; const x = { t: Date.now(), ...e }; undoLog.push(x); journalLog({ ev: 'undo', e: x }); }
 
 /** Copy to "<dest>.pixelpress-part", check the copy byte for byte, and only then
  *  move the original to the Recycle Bin (overwrite mode) and rename into place. */
@@ -249,7 +280,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
     try { await fsp.copyFile(finalTmp, part); } catch (e) { await fsp.rm(part, { force: true }).catch(() => {}); throw e; }
     const [a, b] = await Promise.all([sha256File(finalTmp), sha256File(part)]);
     if (a !== b) { await fsp.rm(part, { force: true }).catch(() => {}); throw new Error('copy to the destination was not identical - original untouched'); }
-    if (!standalone) journalLog({ ev: 'part', src, dest, part, overwrite: opts.outputMode === 'overwrite' });
+    if (!standalone) journalLog({ ev: 'part', src, dest, part, overwrite: opts.outputMode === 'overwrite', srcSize: srcStat && srcStat.size });
     if (opts.outputMode === 'overwrite') {
       try { await shell.trashItem(src); } catch (e) {
         // No Recycle Bin here (network drive, NAS): keep the original in a folder next to it.
@@ -264,7 +295,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
         finally { if (bPath) reservedNames.delete(bPath.toLowerCase()); }
       }
       movedOriginal = true;
-      if (!standalone) journalLog({ ev: 'trashed', src });
+      if (!standalone) journalLog({ ev: 'trashed', src, backup: placed.backup || null });
     }
     try { await fsp.rename(part, dest); } catch (e) {
       if (movedOriginal) {
@@ -291,6 +322,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
 async function copyKeptOriginal(src, outExt, opts, outRoot) {
   const srcStat = await fsp.stat(src);
   const dest = await destinationFor(src, outExt, opts, outRoot);
+  journalLog({ ev: 'part', src, dest, part: dest + '.pixelpress-copy', overwrite: false });
   try { await fsp.copyFile(src, dest); } finally { reservedNames.delete(dest.toLowerCase()); }
   await applyDates(dest, srcStat, opts);
   undoNote({ kind: 'output', dest, outSize: srcStat.size });
@@ -303,8 +335,12 @@ function saveUndo(m) {
   const p = undoPath();
   if (!p) return;
   const tmpP = `${p}.${process.pid}.tmp`;
-  try { fs.writeFileSync(tmpP, JSON.stringify(m)); fs.renameSync(tmpP, p); }
-  catch { try { fs.rmSync(tmpP, { force: true }); } catch {} }
+  try {
+    const fd = fs.openSync(tmpP, 'w');
+    try { fs.writeSync(fd, JSON.stringify(m)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmpP, p); // atomic: the old record or the new one, never a half-written file
+    return true;
+  } catch { try { fs.rmSync(tmpP, { force: true }); } catch {} return false; }
 }
 
 function loadUndo() { const p = undoPath(); if (!p) return null; try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } }

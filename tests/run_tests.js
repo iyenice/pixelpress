@@ -285,7 +285,27 @@ const OPTS = { mode: 'smart', speed: 'balanced', target: 80, formats: { jpegli: 
     r = await run1(gps, { speed: 'fast', grainMin: 0.9999, minSavings: 0, metadata: 'none' });
     check('robust', 'below-target result with metadata removal: original repacked, not an error', r.ok && r.lossless && (r.errors || []).some((e) => /Metadata removed/.test(e)), r.error || (r.errors || []).join(';'));
     r = await run1(gps, { speed: 'fast', grainMin: 0.9999, minSavings: 0, resize: { mode: 'percent', value: 50 } });
-    check('robust', 'below-target result is used only when a new file is needed (resize), and says so', r.ok && !r.keptOriginal && (r.errors || []).some((e) => /below the quality target .*used because a new file was needed/.test(e)), r.error || (r.errors || []).join(';'));
+    check('robust', 'resize that cannot reach the target: not done, said plainly, original untouched', !r.ok && /^Not resized: no result reached the selected quality/.test(r.error), r.error || (r.errors || []).join(';'));
+    r = await run1(path.join(CORPUS, 'png_exif_xmp.png'), { speed: 'fast', grainMin: 0.9999, minSavings: 0, metadata: 'none', formats: { jpegli: true, mozjpeg: false } });
+    {
+      const lossless = r.ok && r.winner && r.winner.setting === 'lossless';
+      const left = lossless ? require('child_process').spawnSync('exiftool', ['-s', '-s', '-s', '-EXIF:all', '-XMP:all', r.dest], { encoding: 'utf8' }).stdout.trim() : '';
+      check('robust', 'PNG metadata removal never lowers quality (lossless PNG with metadata gone, or refused)', (lossless && left === '') || (!r.ok && /^Metadata not removed/.test(r.error)), r.error || `${JSON.stringify(r.winner)} left=${left.slice(0, 80)}`);
+    }
+    {
+      const { qualityProblem } = require(path.join(__dirname, '..', 'src', 'engine', 'codecs.js'));
+      const ctx = { gates: { target: 80, grainMin: 0.5, baMax: 2 }, speed: { butteraugli: true } };
+      const ok = { score: 85, grain: 0.9, ba: 1.2 };
+      const cases = [
+        ['passes', ok, null], ['search exhausted', { ...ok, belowTarget: true }, /below/], ['not measured at full size', { ...ok, unverified: true }, /not measured/],
+        ['missing score', { ...ok, score: null }, /missing or invalid/], ['NaN score', { ...ok, score: NaN }, /missing or invalid/], ['score under target', { ...ok, score: 79.9 }, /below/],
+        ['detail under threshold', { ...ok, grain: 0.4 }, /detail/], ['NaN detail', { ...ok, grain: NaN }, /detail/], ['Butteraugli missing', { ...ok, ba: undefined }, /not validated/],
+        ['Butteraugli over limit', { ...ok, ba: 2.5 }, /Butteraugli/], ['lossless is always fine', { lossless: true }, null],
+      ];
+      check('robust', 'final quality check: every missing, invalid or failing measurement is refused', cases.every(([, c, want]) => { const p = qualityProblem(c, ctx); return want ? want.test(p || '') : p === null; }),
+        cases.map(([n, c]) => `${n}=${qualityProblem(c, ctx)}`).join('; '));
+      check('robust', 'Instant (no measurement by design) is not refused for lacking a score', qualityProblem({ score: null }, { gates: ctx.gates, speed: { oneShot: true } }) === null);
+    }
     process.env.PIXELPRESS_MAX_MP = '5'; // pretend a small PC: a 12 MP HEIC is then too large to decode here
     r = await run1(path.join(CORPUS, 'heic_12mp.heic'));
     delete process.env.PIXELPRESS_MAX_MP;
