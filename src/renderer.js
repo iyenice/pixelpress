@@ -633,7 +633,7 @@ function paintStats() {
   const st = batchStats(idxs);
   const total = batch ? batch.idxs.length : files.length;
   const diff = st.before - st.after;
-  setT('bState', batch ? (batch.ended ? 'finished' : 'running…') : (files.length ? 'not started' : ''));
+  setT('bState', batch ? (batch.ended ? 'finished' : batch.stopping ? 'stopping…' : 'running…') : (files.length ? 'not started' : ''));
   setT('bSaved', st.count ? (diff >= 0 ? fmtBytes(diff) : '+' + fmtBytes(-diff)) : '—');
   setT('bPct', st.count ? fmtPct(pct(st.before, st.after)) : '');
   setT('bSub', total ? `${st.count} of ${total} images done${st.errors ? ` · ${st.errors} failed` : ''}` : 'Drop images to start');
@@ -721,7 +721,7 @@ $('start').onclick = async () => {
   } catch (e) {
     alert('Optimization failed: ' + String((e && e.message) || e));
   } finally {
-    running = false; $('cancel').hidden = true; $('cancel').disabled = false;
+    running = false; $('cancel').hidden = true; $('cancel').disabled = false; $('cancel').textContent = 'Stop';
     // apply the final state of any file whose last progress message has not arrived yet
     const finals = batchRes && Array.isArray(batchRes.results) ? batchRes.results : [];
     finals.forEach((d) => { if (d && typeof d.idx === 'number') applyProgress({ ...d, bid: curBid }); });
@@ -794,7 +794,13 @@ function applyProgress(d) {
   renderRow(i);
 }
 API.onProgress(applyProgress);
-$('cancel').onclick = () => { $('cancel').disabled = true; API.cancel().catch(() => {}); };
+// Acknowledge at once; photos already being written finish safely, which can take a few seconds.
+$('cancel').onclick = () => {
+  $('cancel').disabled = true; $('cancel').textContent = 'Stopping…';
+  if (batch && !batch.ended) batch.stopping = true;
+  setT('bState', 'stopping…');
+  API.cancel().catch(() => {});
+};
 
 // ---------------- compare ----------------
 let zoom = false, pos = 50, cmpToken = 0, cmpPrevFocus = null;
