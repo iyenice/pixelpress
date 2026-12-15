@@ -35,7 +35,7 @@ function child() {
   fsp.stat = async (p, ...r) => { if (justPlaced && String(p) === justPlaced) { justPlaced = null; hit('before-undo-entry'); } return oStat(p, ...r); };
   const shellTrash = async (p) => { if (process.env.CR_NOBIN) throw new Error('no Recycle Bin on this drive'); hit('before-trash'); await trash(p); hit('after-trash'); };
   let renameFails = +process.env.CR_RENAME_FAIL || 0;
-  fs.renameSync = (a, b) => { if (String(a).includes('last.json.')) hit('saving-undo'); return oRenameSync(a, b); };
+  fs.renameSync = (a, b) => { if (String(a).includes('last.json.')) hit('saving-undo'); if (process.env.CR_RECOVER_LOCK && String(a).endsWith('.pixelpress-part')) { const e = new Error('EBUSY: file is locked'); e.code = 'EBUSY'; throw e; } return oRenameSync(a, b); };
   const fake = { app: { isPackaged: false, whenReady: () => new Promise(() => {}), on() {} }, BrowserWindow: function () {}, ipcMain: { handle() {} }, dialog: {}, shell: { trashItem: shellTrash }, nativeImage: { createFromPath: () => ({ isEmpty: () => true }) } };
   const o = Module._load; Module._load = function (r, ...a) { return r === 'electron' ? fake : o.call(this, r, ...a); };
   process.env.PIXELPRESS_TEST = 1; process.env.PIXELPRESS_UNDO = T + '/last.json'; process.env.PIXELPRESS_RECYCLE = T + '/bin'; process.env.PIXELPRESS_JOURNAL = T + '/j.log';
@@ -95,6 +95,21 @@ function parent() {
     const back = SRC.every((f) => fs.existsSync(path.join(T, 'in', f)) && sha(path.join(T, 'in', f)) === orig[f]);
     const outs = fs.existsSync(path.join(T, 'out')) ? fs.readdirSync(path.join(T, 'out')).length : 0;
     ck(`[${s.name}] Undo restores every original byte for byte and removes the outputs (${changed} change(s) before Undo)`, back && outs === 0 && (changed === 0 || undo.ok), JSON.stringify(undo).slice(0, 300));
+    fs.rmSync(T, { recursive: true, force: true });
+  }
+  { // the destination is still locked at the first restart: nothing may be lost, the next start finishes it
+    const name = 'locked file stays locked at the first restart';
+    const T = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-crash-'));
+    fs.mkdirSync(path.join(T, 'in')); fs.mkdirSync(path.join(T, 'bin'));
+    const orig = {}; for (const f of SRC) { fs.copyFileSync(path.join(C, f), path.join(T, 'in', f)); orig[f] = sha(path.join(T, 'in', f)); }
+    run(T, { CR_MODE: 'overwrite', CR_RENAME_FAIL: '2' });
+    const a = JSON.parse(run(T, { CR_CMD: 'recover', CR_RECOVER_LOCK: '1' }).stdout.trim().split('\n').pop()).rec;
+    ck(`[${name}] first restart: journal kept, copy kept`, a && a.stuck === 1 && fs.existsSync(path.join(T, 'j.log')), JSON.stringify(a));
+    ck(`[${name}] every original still exists byte for byte`, Object.values(orig).every((h) => allCopies(T).has(h)));
+    const b = JSON.parse(run(T, { CR_CMD: 'recover' }).stdout.trim().split('\n').pop()).rec;
+    ck(`[${name}] next restart finishes it`, b && b.finished === 1 && !b.stuck && !fs.existsSync(path.join(T, 'j.log')), JSON.stringify(b));
+    run(T, { CR_CMD: 'undo' });
+    ck(`[${name}] Undo restores every original byte for byte`, SRC.every((f) => fs.existsSync(path.join(T, 'in', f)) && sha(path.join(T, 'in', f)) === orig[f]));
     fs.rmSync(T, { recursive: true, force: true });
   }
   console.log(`\n${pass} passed, ${fail} failed`);

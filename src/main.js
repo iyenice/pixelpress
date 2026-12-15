@@ -64,6 +64,7 @@ else if (!process.env.PIXELPRESS_TEST) app.whenReady().then(() => {
     const msg = `The last batch was interrupted after ${r.done} of ${r.total} photos.` +
       (r.finished ? ` ${r.finished} half-finished file(s) were completed.` : '') +
       (r.removed ? ` ${r.removed} unfinished temporary file(s) were removed; their originals are untouched.` : '') +
+      (r.stuck ? ` ${r.stuck} finished file(s) could not be put in place yet (file in use?); PixelPress will try again at the next start - the originals are in the Recycle Bin.` : '') +
       ' Photos not listed as finished were not changed.' +
       (r.undoable ? ` The ${r.undoable} change(s) it made can be reversed with Undo last batch.` : '');
     dialog.showMessageBox(win, { type: 'info', title: 'PixelPress', message: 'Previous batch interrupted', detail: msg });

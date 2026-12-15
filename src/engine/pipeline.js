@@ -283,7 +283,7 @@ async function runBatchNow(files, opts, outRoot, send) {
     await flushDates().catch(() => {}); clearDateQueue();
     entries = takeUndoLog();
     // the journal (which also holds the undo entries) is removed only after the record is saved
-    journalEnd(!!entries.length && !saveUndo({ when: started, mode: opts.outputMode, entries }));
+    journalEnd(!!entries.length && !saveUndo({ when: started, mode: opts.outputMode, entries }, { retireOnFail: true }));
   }
   const ms = Date.now() - started;
   logLine(`batch: ${files.length} files, ${opts.speed}, ${workers} jobs, ${(ms / 1000).toFixed(1)} s (${Math.round(ms / Math.max(1, files.length))} ms/photo), tools ${JSON.stringify(getProfile())}`);

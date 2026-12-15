@@ -124,18 +124,18 @@ async function memGuard(dims, sampleBytesPerPx = 3, { waitMs = 60000 } = {}) {
   if (!dims) return;
   const { w, h } = dims;
   if (!(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= 1e6 && h <= 1e6)) {
-    throw new Error('Invalid picture size in the file - skipped, original untouched');
+    throw new Error('Invalid picture size in the file - not processed, original untouched');
   }
   const need = inProcessNeed(dims, sampleBytesPerPx), mp = (w * h) / 1e6;
   const capMP = Number(process.env.PIXELPRESS_MAX_MP); // tests: pretend a smaller PC
   const hard = os.totalmem() * 0.6;
   if ((capMP > 0 && mp > capMP) || need > hard) {
-    throw new Error(`Too large to process safely on this PC (${Math.round(mp)} MP needs about ${gb(need)} GB; this PC has ${gb(os.totalmem())} GB) - skipped, original untouched`);
+    throw new Error(`Too large to process safely on this PC (${Math.round(mp)} MP needs about ${gb(need)} GB; this PC has ${gb(os.totalmem())} GB) - not processed, original untouched`);
   }
   const enough = () => os.freemem() >= need * 1.1;
   for (let t = 0; !enough() && t < waitMs; t += 1000) await new Promise((r) => setTimeout(r, 1000));
   if (!enough()) {
-    throw new Error(`Not enough free memory right now (${Math.round(mp)} MP needs about ${gb(need)} GB, ${gb(os.freemem())} GB free) - skipped, original untouched; close other programs and run it again`);
+    throw new Error(`Not enough free memory right now (${Math.round(mp)} MP needs about ${gb(need)} GB, ${gb(os.freemem())} GB free) - not processed, original untouched; close other programs and run it again`);
   }
 }
 

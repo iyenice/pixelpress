@@ -196,6 +196,7 @@ function journalLog(o) {
 function journalStart(n, mode) {
   const p = journalPath(); if (!p) return;
   if (fs.existsSync(p)) recoverOneJournal(p); // a previous batch whose record could not be saved
+  if (fs.existsSync(p)) try { fs.renameSync(p, `${p}.${Date.now()}.pending`); } catch {} // still unfinished: set aside, never overwrite
   journalActive = true;
   try { fs.writeFileSync(p, JSON.stringify({ t: Date.now(), ev: 'start', n, mode }) + '\n'); } catch {}
 }
@@ -210,7 +211,7 @@ function recoverOneJournal(p) {
   const done = new Set(lines.filter((l) => l.ev === 'done').map((l) => l.src));
   const trashedEv = new Map(lines.filter((l) => l.ev === 'trashed').map((l) => [l.src, l]));
   const backupOf = new Map(lines.filter((l) => l.ev === 'backup' && l.backup).map((l) => [l.src, l.backup]));
-  let finished = 0, removed = 0;
+  let finished = 0, removed = 0, stuck = 0;
   const finishedSrc = new Set();
   for (const l of lines.filter((x) => x.ev === 'part' && !done.has(x.src))) {
     if (!fs.existsSync(l.part)) continue;
@@ -218,7 +219,7 @@ function recoverOneJournal(p) {
       // the original is already in the Recycle Bin / backup folder: the verified copy takes its place
       if ((trashedEv.has(l.src) || l.overwrite) && !fs.existsSync(l.src)) { fs.renameSync(l.part, l.dest); finished++; finishedSrc.add(l.src); }
       else { fs.rmSync(l.part, { force: true }); removed++; } // the original is still there: drop the copy
-    } catch {} // never delete a copy that could not be put in place
+    } catch { stuck++; } // never delete a copy that could not be put in place; keep the journal for it
   }
   // Undo record of the interrupted batch: every recorded entry, plus files placed after their
   // last record (crash between placing a file and recording it, or finished just above).
@@ -237,8 +238,8 @@ function recoverOneJournal(p) {
     undoSaved = saveUndo({ when: start.t || Date.now(), mode: entries.some((e) => e.kind === 'replace') ? 'overwrite' : (start.mode || 'folder'), entries, recovered: true });
   }
   // the journal goes only once its undo record is safely written
-  if (!entries.length || undoSaved) try { fs.rmSync(p, { force: true }); } catch {}
-  return { total, done: done.size, finished, removed, undoable: entries.length };
+  if (!stuck && (!entries.length || undoSaved)) try { fs.rmSync(p, { force: true }); } catch {}
+  return { total, done: done.size, finished, removed, stuck, undoable: entries.length };
 }
 
 /** Returns a short report of an interrupted batch (GUI or stale CLI), or null. */
@@ -246,6 +247,7 @@ function journalRecover() {
   const targets = [];
   const mainP = journalPath();
   if (mainP && fs.existsSync(mainP)) targets.push(mainP);
+  if (mainP) try { const d = path.dirname(mainP), b = path.basename(mainP); for (const n of fs.readdirSync(d)) if (n.startsWith(b + '.') && n.endsWith('.pending')) targets.push(path.join(d, n)); } catch {}
   if (!process.env.PIXELPRESS_JOURNAL && !process.env.PIXELPRESS_TEST) {
     try {
       const dir = app.getPath('userData');
@@ -262,7 +264,7 @@ function journalRecover() {
     const r = recoverOneJournal(p);
     if (!r) continue;
     if (!agg) agg = r;
-    else { agg.total += r.total; agg.done += r.done; agg.finished += r.finished; agg.removed += r.removed; agg.undoable = Math.max(agg.undoable || 0, r.undoable || 0); }
+    else { agg.total += r.total; agg.done += r.done; agg.finished += r.finished; agg.removed += r.removed; agg.stuck = (agg.stuck || 0) + (r.stuck || 0); if (r.undoable) agg.undoable = r.undoable; } // the last record written is the one Undo uses
   }
   return agg;
 }
@@ -340,7 +342,7 @@ async function copyKeptOriginal(src, outExt, opts, outRoot) {
 
 const undoPath = () => process.env.PIXELPRESS_UNDO || (process.env.PIXELPRESS_TEST ? null : path.join(app.getPath('userData'), 'last-batch.json'));
 
-function saveUndo(m) {
+function saveUndo(m, { retireOnFail = false } = {}) {
   const p = undoPath();
   if (!p) return true;
   const tmpP = `${p}.${process.pid}.tmp`;
@@ -351,9 +353,9 @@ function saveUndo(m) {
     return true;
   } catch {
     try { fs.rmSync(tmpP, { force: true }); } catch {}
-    // the previous batch's record must not stay as "last batch": Undo would revert the wrong batch.
-    // This batch's record stays in the journal and is rebuilt at the next start.
-    try { fs.rmSync(p, { force: true }); } catch {}
+    // at the end of a batch: the previous batch's record must not stay as "last batch" (Undo would
+    // revert the wrong batch); this batch's record stays in the journal and is rebuilt at the next start
+    if (retireOnFail) try { fs.rmSync(p, { force: true }); } catch {}
     return false;
   }
 }
