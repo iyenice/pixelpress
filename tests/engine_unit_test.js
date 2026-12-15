@@ -310,6 +310,10 @@ function mkPng(w, h, ct, extra = []) {
     const info = m.parseRecycleInfo(v2);
     check('parseRecycleInfo parses v2 $I header', info && info.path === testPath && info.size === 123456);
     check('parseRecycleInfo rejects truncated buffer safely', m.parseRecycleInfo(Buffer.alloc(10)) === null);
+    // Windows records paths over 260 characters with the \\?\ prefix (seen on Windows 11): Undo must still find them
+    const mk = (p) => { const u = Buffer.from(p + '\0', 'utf16le'); const b = Buffer.alloc(28 + u.length); b.writeBigInt64LE(2n, 0); b.writeBigInt64LE(5n, 8); b.writeBigInt64LE(130000000000000000n, 16); b.writeInt32LE(u.length / 2, 24); u.copy(b, 28); return m.parseRecycleInfo(b).path; };
+    check('parseRecycleInfo drops the long-path prefix (local and network)', mk('\\\\?\\C:\\Long\\x.jpg') === 'C:\\Long\\x.jpg' && mk('\\\\?\\UNC\\nas\\share\\x.jpg') === '\\\\nas\\share\\x.jpg',
+      mk('\\\\?\\C:\\Long\\x.jpg') + ' | ' + mk('\\\\?\\UNC\\nas\\share\\x.jpg'));
   }
 
   // 12. memEstimate & MEM / SLOTS sanity

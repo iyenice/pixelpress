@@ -378,7 +378,9 @@ function parseRecycleInfo(buf) {
     let p;
     if (ver === 2) { const n = buf.readInt32LE(24); if (n < 0) return null; p = buf.toString('utf16le', 28, Math.min(buf.length, 28 + n * 2)); }
     else p = buf.toString('utf16le', 24, Math.min(buf.length, 24 + 520));
-    return { size, when, path: p.replace(/\0.*$/s, '') };
+    // Windows stores long paths (over 260 characters) with the \\?\ prefix: compare without it
+    const clean = p.replace(/\0.*$/s, '').replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
+    return { size, when, path: clean };
   } catch { return null; }
 }
 

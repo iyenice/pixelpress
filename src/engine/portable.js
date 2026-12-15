@@ -21,12 +21,14 @@ function writable(dir) {
 }
 
 /** Copy (never move) the settings of an earlier, non-portable PixelPress the first time the data
- *  folder is created, so presets, settings and statistics are not lost. */
+ *  folder is created, so presets, settings and statistics are not lost. The Undo record is not
+ *  copied: it belongs to the other installation, and a second copy of it would let this one undo
+ *  that installation's batch (or the same batch twice). */
 function copyOldProfile(oldDir, dataDir) {
   const copied = [];
   try {
     if (!oldDir || !fs.existsSync(oldDir) || path.resolve(oldDir) === path.resolve(dataDir)) return copied;
-    for (const name of ['Local Storage', 'last-batch.json', 'pixelpress.log']) {
+    for (const name of ['Local Storage', 'pixelpress.log']) {
       const from = path.join(oldDir, name);
       if (!fs.existsSync(from)) continue;
       try { fs.cpSync(from, path.join(dataDir, name), { recursive: true, errorOnExist: false, force: false }); copied.push(name); } catch {}

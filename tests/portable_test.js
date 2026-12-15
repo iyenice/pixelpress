@@ -33,8 +33,8 @@ try {
   check('settings, session, crash dumps, logs and temp all point into data', ['userData', 'sessionData', 'crashDumps', 'logs', 'temp'].every((k) => String(app.paths[k]).startsWith(data)),
     JSON.stringify(app.paths));
   check('work files (TEMP/TMP) go to data\\temp', env.TEMP === path.join(data, 'temp') && env.TMP === env.TEMP && fs.existsSync(env.TEMP));
-  check('old settings, presets and undo record copied on first run', fs.readFileSync(path.join(data, 'Local Storage', 'leveldb', '000003.log'), 'utf8') === 'settings and presets'
-    && fs.existsSync(path.join(data, 'last-batch.json')) && !fs.existsSync(path.join(data, 'unrelated.bin')), (st.copied || []).join(', '));
+  check('old settings and presets copied on first run; the other installation\'s Undo record is not', fs.readFileSync(path.join(data, 'Local Storage', 'leveldb', '000003.log'), 'utf8') === 'settings and presets'
+    && !fs.existsSync(path.join(data, 'last-batch.json')) && !fs.existsSync(path.join(data, 'unrelated.bin')), (st.copied || []).join(', '));
   check('the old AppData profile is left as it was (copied, not moved)', fs.existsSync(path.join(old, 'last-batch.json')) && fs.existsSync(path.join(old, 'Local Storage')));
 
   // 2. second start: no second copy over newer data
