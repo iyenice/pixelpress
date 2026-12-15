@@ -1,4 +1,4 @@
-PixelPress 1.0.1 - perceptual photo compressor for Windows
+PixelPress 1.0.0 - perceptual photo compressor for Windows
 ==========================================================
 
 Makes JPEG, HEIC, WebP and TIFF photos smaller at the same resolution while keeping them visually
@@ -91,8 +91,4 @@ Known limits
 Third-party tools and their licences: THIRD_PARTY.txt and resources\bin\licenses
 
 Version history
-- 1.0.1: Fast, Balanced and Maximum never save a result below the chosen quality (the original
-  is kept, or the row says why a resize / metadata removal was not done); pictures too large for the PC's memory are
-  refused instead of closing the app; Undo also works after a crash or power cut during a batch;
-  steadier file list on long batches; smaller download.
-- 1.0.0 (12 Dec 2026): first public release.
+- 1.0.0 (15 Dec 2026): first public release.
