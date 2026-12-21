@@ -9,6 +9,7 @@ const { slotted, isStopping, onStop, stoppedError } = require('./runtime');
 const IDLE_MS = 4000; // an unused worker (and its decoder memory) goes away after this time
 const idle = [];
 const busy = new Set();
+let proven = false; // a worker has already answered
 let usable = true; // false: worker threads cannot run here, use the main thread
 
 function spawnWorker() {
@@ -24,7 +25,7 @@ function spawnWorker() {
     if (j) j.rej(e);
   };
   w.on('message', (m) => {
-    slot.answered = true;
+    slot.answered = proven = true;
     const j = slot.job; slot.job = null;
     busy.delete(slot);
     if (m.error) { // a decoder that failed may be left in a bad state: the next photo gets a fresh one
@@ -67,7 +68,7 @@ async function offload(op, arg, here, transfer = []) {
         if (isStopping()) throw stoppedError();
         if (e.fromWorker) throw e;
         // The worker ran out of memory or died on this photo: never try it again in the main process.
-        if (e.code === 'ERR_WORKER_OUT_OF_MEMORY' || e.started) throw new Error('This photo could not be decoded (not enough memory or damaged file) - original left untouched');
+        if (e.code === 'ERR_WORKER_OUT_OF_MEMORY' || e.started || proven) throw new Error('This photo could not be decoded (not enough memory or damaged file) - original left untouched');
         usable = false; // worker threads do not start here
       }
     }
@@ -77,6 +78,10 @@ async function offload(op, arg, here, transfer = []) {
 
 const heicDecode = (head) => offload('heicDecode', { head }, () => heic.heicDecode(head));
 const tiffPixels = (head, page) => offload('tiffPixels', { head, page }, () => ({ rgba: heic.tiffPixels(head, page) })).then((r) => r.rgba);
-const rasterToInput = (r) => offload('rasterToInput', r, () => heic.rasterToInput(r));
+/** `r` is used up: once workers are known to run, its pixels move to the worker instead of being copied. */
+const rasterToInput = (r) => {
+  const b = r.rgba, own = proven && b.byteOffset === 0 && b.byteLength === b.buffer.byteLength && b.byteLength > 65536;
+  return offload('rasterToInput', r, () => heic.rasterToInput(r), own ? [b.buffer] : []);
+};
 
 module.exports = { heicDecode, tiffPixels, rasterToInput };

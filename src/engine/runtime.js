@@ -196,6 +196,21 @@ function cleanStaleTemp() {
   } catch {}
 }
 
+/** The original's bytes, read from its drive once per photo: the encoders, the lossless repack and the
+ *  metadata check all need them, and on a network drive each extra read costs as much as the first.
+ *  The buffer is shared - never change it in place. Outside keepSource it is an ordinary read. */
+const sources = new Map();
+function readSource(p) {
+  const s = sources.get(p);
+  if (!s) return fsp.readFile(p);
+  if (!s.data) s.data = fsp.readFile(p);
+  return s.data;
+}
+async function keepSource(p, fn) {
+  const own = {}; sources.set(p, own);
+  try { return await fn(); } finally { if (sources.get(p) === own) sources.delete(p); }
+}
+
 const pathKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
 
 const sha256File = (f) => new Promise((res, rej) => {
@@ -254,6 +269,8 @@ module.exports = {
   mkWorkDir,
   logLine,
   cleanStaleTemp,
+  readSource,
+  keepSource,
   pathKey,
   sha256File,
   friendlyError,

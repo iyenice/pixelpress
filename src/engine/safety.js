@@ -190,22 +190,29 @@ const journalPath = () => process.env.PIXELPRESS_JOURNAL || (process.env.PIXELPR
 let journalActive = false;
 let journalKeep = false; // a step was left half done: the journal must survive this batch
 
-// Each line is flushed to disk before the step it describes goes ahead, so a crash or power cut at
-// any point leaves enough to finish or undo the batch at the next start.
+// Each line that announces a step is forced to disk before the step goes ahead, so a crash or power
+// cut at any point leaves enough to finish or undo the batch at the next start. 'undo' and 'done'
+// follow a finished step and are rebuilt from the lines before them if a power cut loses them, so
+// they are only written: forcing them too held up the app three times per photo instead of once.
+let journalFd = null;
+const closeJournal = () => { if (journalFd != null) { try { fs.closeSync(journalFd); } catch {} journalFd = null; } };
 function journalLog(o) {
   const p = journalPath(); if (!p || !journalActive) return;
-  let fd = null;
-  try { fd = fs.openSync(p, 'a'); fs.writeSync(fd, JSON.stringify({ t: Date.now(), ...o }) + '\n'); fs.fsyncSync(fd); } catch {}
-  finally { if (fd != null) try { fs.closeSync(fd); } catch {} }
+  try {
+    if (journalFd == null) journalFd = fs.openSync(p, 'a');
+    fs.writeSync(journalFd, JSON.stringify({ t: Date.now(), ...o }) + '\n');
+    if (o.ev !== 'undo' && o.ev !== 'done') fs.fsyncSync(journalFd);
+  } catch { closeJournal(); }
 }
 function journalStart(n, mode) {
   const p = journalPath(); if (!p) return;
+  closeJournal();
   if (fs.existsSync(p)) recoverOneJournal(p); // a previous batch whose record could not be saved
   if (fs.existsSync(p)) try { fs.renameSync(p, `${p}.${Date.now()}.pending`); } catch {} // still unfinished: set aside, never overwrite
   journalActive = true;
   try { fs.writeFileSync(p, JSON.stringify({ t: Date.now(), ev: 'start', n, mode }) + '\n'); } catch {}
 }
-function journalEnd(keepFile = false) { journalActive = false; const keep = keepFile || journalKeep; journalKeep = false; const p = journalPath(); if (p && !keep) try { fs.rmSync(p, { force: true }); } catch {} }
+function journalEnd(keepFile = false) { journalActive = false; closeJournal(); const keep = keepFile || journalKeep; journalKeep = false; const p = journalPath(); if (p && !keep) try { fs.rmSync(p, { force: true }); } catch {} }
 
 function recoverOneJournal(p) {
   if (!p || !fs.existsSync(p)) return null;

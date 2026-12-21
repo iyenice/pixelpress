@@ -17,6 +17,7 @@ const {
   tail,
   slotted,
   mkWorkDir,
+  readSource,
   sha256File,
   memGuard,
   inProcessNeed,
@@ -510,7 +511,7 @@ let jpegtranHasRevert = true; // MozJPEG jpegtran needs -revert to skip slow pro
 /** Copy the source into a fresh temp folder and run every allowed encoder. */
 async function buildCandidates(file, opts, onStage) {
   const src = file.path;
-  const head = await fsp.readFile(src);
+  const head = await readSource(src);
   // Real format from the file's first bytes (a PNG named .jpg, a JPEG named .png, ...).
   const kind = sniff(head);
   if (!kind) throw new Error(head.length ? 'Not a supported image (unknown or damaged file)' : 'Empty file');
@@ -598,7 +599,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     head = h.png;
     ctx.dims = { w: h.width, h: h.height };
   } else {
-    if (!ctx.copied) await fsp.copyFile(src, path.join(tmp, ctx.inName));
+    if (!ctx.copied) await fsp.writeFile(path.join(tmp, ctx.inName), head);
     if (!isJpeg) ctx.metaSegs = pngMetaSegments(head);
     if (isJpeg) ctx.mpf = extractMpf(head); // HDR gain map / secondary images, if intact
     if (isJpeg) {
@@ -900,7 +901,7 @@ const summarize = (cands) => cands.map((c) => ({
  *  Returns the file name inside tmp, or null if not possible or not proven identical. */
 async function losslessRepack(src, tmp, opts, srcSize = 0) {
   try {
-    const buf = await fsp.readFile(src);
+    const buf = await readSource(src);
     if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
     const app14 = extractApp14(buf);
     await fsp.writeFile(path.join(tmp, 'll_in.jpg'), buf);

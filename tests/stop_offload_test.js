@@ -18,6 +18,8 @@ const need = (n) => path.join(__dirname, 'corpus', n);
 const BIN = process.env.PIXELPRESS_BINMAP ? JSON.parse(process.env.PIXELPRESS_BINMAP) : null;
 
 (async () => {
+  const big0 = Buffer.from(Array.from({ length: 9000 }, (_, i) => (i * 31) & 255));
+  check('PNG checksum: built-in and fallback agree', !require('zlib').crc32 || (require('zlib').crc32(big0) === heic.crc32js(big0) && require('zlib').crc32(big0, 77) === heic.crc32js(big0, 77)));
   // ---- worker threads: same result as in the main process
   const w = 64, h = 48, rgba = Buffer.alloc(w * h * 4); for (let i = 0; i < rgba.length; i++) rgba[i] = i % 4 === 3 ? 255 : (i * 7) & 255;
   const raster = { rgba, width: w, height: h, hasAlpha: false, icc: null, exifTiff: null, xmp: null };
@@ -70,6 +72,36 @@ const BIN = process.env.PIXELPRESS_BINMAP ? JSON.parse(process.env.PIXELPRESS_BI
     const k3 = (await m.runBatch(kf, { ...KO, minSavings: 5, copyKept: false }, null, () => {})).results[0];
     check('copies off: a photo that gets smaller is still written', k3.status === 'done' && !k3.keptOriginal && fs.readdirSync(path.join(kd, 'compressed')).join() === 'a.jpg');
     check('command line: --skip-kept', m.parseCli(['a.jpg', '--skip-kept']).opts.copyKept === false && m.parseCli(['a.jpg']).opts.copyKept === true);
+
+    // ---- the original is read once, and the shared copy in memory is never altered
+    const rd = path.join(T, 'reads'); fs.mkdirSync(rd);
+    const readFile0 = fs.promises.readFile; let reads = 0; const seen = new Map();
+    fs.promises.readFile = async (p, ...x) => { const b = await readFile0.call(fs.promises, p, ...x); if (String(p).startsWith(rd + path.sep)) { reads++; seen.set(p, b); } return b; };
+    const kinds = [{}, { minSavings: 99 }, { metadata: 'none', minSavings: 99 }, { metadata: 'no-location' }, { resize: { mode: 'long', value: 900 } }, { skipBelowQuality: 100, metadata: 'no-location' }];
+    let most = 0, altered = 0;
+    for (const x of kinds) for (const f of names) {
+      const p = path.join(rd, 'r' + path.extname(f)); fs.copyFileSync(f, p); reads = 0; seen.clear();
+      await m.runBatch([{ path: p, size: fs.statSync(p).size, rel: '' }], { ...O, speed: 'instant', ...x }, path.join(T, 'reads-out'), () => {});
+      most = Math.max(most, reads); if (seen.size && sha(seen.get(p)) !== sha(fs.readFileSync(p))) altered++;
+    }
+    fs.promises.readFile = readFile0;
+    check('each original is read in full only once, whatever the settings', most === 1, `at most ${most}`);
+    check('the shared bytes of the original are never changed in memory', altered === 0);
+
+    // ---- power cut that loses the lines which are written but not forced to disk
+    for (const mode of ['folder', 'overwrite']) {
+      const pd = path.join(T, 'cut-' + mode); fs.mkdirSync(pd); const J = process.env.PIXELPRESS_JOURNAL;
+      const pf = names.slice(0, 4).map((f, i) => { const p = path.join(pd, i + path.extname(f)); fs.copyFileSync(f, p); return { path: p, size: fs.statSync(p).size, rel: '' }; });
+      const h0 = pf.map((f) => sha(fs.readFileSync(f.path))); let saved = '', n = 0;
+      const trash0 = fake.shell.trashItem, bdir = path.join(T, 'bin', 'S-9'); fs.mkdirSync(bdir, { recursive: true });
+      fake.shell.trashItem = async (p) => { const nm = Buffer.from(p + '\0', 'utf16le'), k = Buffer.alloc(28 + nm.length); k.writeBigInt64LE(2n, 0); k.writeBigInt64LE(BigInt(fs.statSync(p).size), 8); k.writeBigInt64LE(BigInt(Date.now() + 11644473600000) * 10000n, 16); k.writeInt32LE(nm.length / 2, 24); nm.copy(k, 28); const id = mode + path.basename(p); fs.writeFileSync(path.join(bdir, '$I' + id), k); fs.renameSync(p, path.join(bdir, '$R' + id)); };
+      await m.runBatch(pf, { ...O, speed: 'instant', outputMode: mode, copyKept: true }, path.join(T, 'cut-out'), (d) => { if (d.status === 'done' && ++n === pf.length) saved = fs.readFileSync(J, 'utf8'); });
+      fs.writeFileSync(J, saved.split('\n').filter((l) => !/"ev":"(undo|done)"/.test(l)).join('\n')); fs.rmSync(process.env.PIXELPRESS_UNDO, { force: true });
+      const rec = S.journalRecover(), un = await m.undoLastBatch(); fake.shell.trashItem = trash0;
+      const left = fs.existsSync(path.join(T, 'cut-out')) ? fs.readdirSync(path.join(T, 'cut-out')).length : 0;
+      check(`power cut, ${mode}: Undo is rebuilt without the unforced lines`, n === pf.length && rec && rec.undoable > 0 && un.ok && !un.failed.length && left === 0 && pf.every((f, i) => sha(fs.readFileSync(f.path)) === h0[i]), JSON.stringify({ undoable: rec && rec.undoable, ...un }));
+    }
+    fs.rmSync(path.join(T, 'bin'), { recursive: true, force: true });
 
     // ---- lossless repack: a result that is too small a saving is dropped before the slow proof
     const dir = fs.mkdtempSync(path.join(T, 'll-')); const src = need('iphone17_12mp.jpg'), size = fs.statSync(src).size;

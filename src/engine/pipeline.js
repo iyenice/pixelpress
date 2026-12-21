@@ -15,6 +15,8 @@ const {
   isStopping,
   stoppedError,
   setStopping,
+  readSource,
+  keepSource,
   friendlyError,
 } = require('./runtime');
 const {
@@ -62,7 +64,7 @@ const NO_STRIP = 'The metadata could not be removed from this file without re-co
 /** Would the metadata policy change this JPEG? (Used when the file is otherwise kept as it is.) */
 async function jpegNeedsStrip(src, pol) {
   if (pol === 'all') return false;
-  const buf = await fsp.readFile(src);
+  const buf = await readSource(src);
   if (sniff(buf) !== 'jpeg') return false;
   if (applyMetaPolicy(metaSegmentsFromJpeg(buf) || [], pol).changed) return true;
   if (pol !== 'none') return false;
@@ -87,11 +89,11 @@ async function compressOne(file, opts, outRoot, onStage) {
     const got = await memAcquire(need);
     if (isStopping()) { memRelease(got); throw stoppedError(); }
     onStage('Reading file'); // the memory wait is over: never leave that label on a photo that is being worked on
-    try { return await compressOneInner(file, opts, outRoot, onStage); } finally { memRelease(got); }
+    try { return await keepSource(file.path, () => compressOneInner(file, opts, outRoot, onStage, head)); } finally { memRelease(got); }
   });
 }
 
-async function compressOneInner(file, opts, outRootIn, onStage) {
+async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
   const outRoot = outDirFor(outRootIn, file, opts);
   const src = file.path;
   let tmp = null;
@@ -125,10 +127,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
   };
   try {
     if (!opts.reoptimize) {
-      let hb;
-      const fd = await fsp.open(src, 'r');
-      try { const buf = Buffer.alloc(256 * 1024); const { bytesRead } = await fd.read(buf, 0, buf.length, 0); hb = buf.subarray(0, bytesRead); }
-      finally { await fd.close(); }
+      const hb = head || (await readSource(src)).subarray(0, 256 * 1024);
       if (sniff(hb) === 'jpeg') {
         const rawExt = path.extname(src), lowExt = rawExt.toLowerCase();
         const jExt = /^\.(jpe?g|jfif)$/.test(lowExt) ? (lowExt === '.jfif' ? '.jpg' : rawExt) : '.jpg';
@@ -148,7 +147,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
         if (!willResize && q != null && minQ > 0 && q < minQ) {
           // Still verify the JPEG isn't truncated or damaged before treating it as a valid kept file.
           if (!tmp) tmp = await mkWorkDir();
-          await fsp.copyFile(src, path.join(tmp, 'chk.jpg'));
+          await fsp.writeFile(path.join(tmp, 'chk.jpg'), await readSource(src));
           onStage('Checking file');
           const chk = await slotted(1, () => run('djpeg', ['-scale', '1/8', '-outfile', NULDEV, 'chk.jpg'], tmp));
           const state = jpegCheckResult(chk);
