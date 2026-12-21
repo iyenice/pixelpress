@@ -707,7 +707,13 @@ async function looksLikeGraphic(ctx) {
     const o = i * c, key = c === 1 ? data[o] : (data[o] << 16) | (data[o + 1] << 8) | data[o + 2];
     counts.set(key, (counts.get(key) || 0) + 1);
   }
-  const top = [...counts.values()].sort((x, y) => y - x).slice(0, 8).reduce((x, y) => x + y, 0) / n;
+  const best = [0, 0, 0, 0, 0, 0, 0, 0]; // eight largest, ascending (sorting every colour of a photo is slow)
+  for (const v of counts.values()) {
+    if (v <= best[0]) continue;
+    let k = 0; while (k < 7 && best[k + 1] < v) { best[k] = best[k + 1]; k++; }
+    best[k] = v;
+  }
+  const top = best.reduce((x, y) => x + y, 0) / n;
   if (top < 0.45) return false;
   // The 5,000-photo reference run flagged 4.7 % of photos without camera data: pictures with a
   // large clipped sky, studio background or black area. Those still contain tens of thousands of

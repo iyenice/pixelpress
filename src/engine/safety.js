@@ -24,9 +24,9 @@ async function expandPaths(paths) {
   const files = [];
   const seenFiles = new Set();
   const seenDirs = new Set();
-  async function walk(p, top) {
-    let st;
-    try { st = await fsp.stat(p); } catch { return; }
+  async function walk(p, top, known) {
+    const st = known || await fsp.stat(p).catch(() => null);
+    if (!st) return;
     if (st.isDirectory()) {
       const name = path.basename(p).toLowerCase();
       if (name === BACKUP_DIR.toLowerCase() || (!top && name === 'compressed')) return; // our own output / backup folders
@@ -35,7 +35,12 @@ async function expandPaths(paths) {
       seenDirs.add(real);
       let entries;
       try { entries = await fsp.readdir(p); } catch { return; }
-      for (const e of entries) await walk(path.join(p, e), false);
+      // Sizes are read 32 at a time (a network drive answers each request slowly); order is kept.
+      for (let i = 0; i < entries.length; i += 32) {
+        const part = entries.slice(i, i + 32).map((e) => path.join(p, e));
+        const stats = await Promise.all(part.map((f) => fsp.stat(f).catch(() => null)));
+        for (let k = 0; k < part.length; k++) if (stats[k]) await walk(part[k], false, stats[k]);
+      }
     } else if (INPUT_EXT.has(path.extname(p).toLowerCase())) {
       const fk = pathKey(p);
       if (seenFiles.has(fk)) return;
@@ -384,6 +389,40 @@ function parseRecycleInfo(buf) {
   } catch { return null; }
 }
 
+/** Every Recycle Bin record of the drives in `srcs`, by lower-case original path. Undo of a large
+ *  batch looks up each photo here; reading the whole bin again for every photo took minutes. */
+async function recycleIndex(srcs, afterMs) {
+  const roots = process.env.PIXELPRESS_RECYCLE ? [process.env.PIXELPRESS_RECYCLE]
+    : [...new Set(srcs.map((s) => path.join(path.parse(s).root, '$Recycle.Bin')))];
+  const index = new Map();
+  for (const root of roots) {
+    let sids = []; try { sids = await fsp.readdir(root); } catch { continue; }
+    for (const sid of sids) {
+      const dir = path.join(root, sid);
+      let names = []; try { names = (await fsp.readdir(dir)).filter((n) => /^\$I/i.test(n)); } catch { continue; } // other users' bins are not readable
+      for (let i = 0; i < names.length; i += 32) {
+        await Promise.all(names.slice(i, i + 32).map(async (n) => {
+          let info = null; try { info = parseRecycleInfo(await fsp.readFile(path.join(dir, n))); } catch {}
+          if (!info || info.when < afterMs - 60000) return;
+          const k = info.path.toLowerCase();
+          if (!index.has(k)) index.set(k, []);
+          index.get(k).push({ i: path.join(dir, n), r: path.join(dir, '$R' + n.slice(2)), when: info.when, size: info.size });
+        }));
+      }
+    }
+  }
+  return index;
+}
+/** Newest record of `src` with the right size whose file is still in the bin. */
+function indexFind(index, src, size) {
+  let best = null;
+  for (const c of index.get(src.toLowerCase()) || []) {
+    if ((size != null && c.size !== size) || (best && c.when <= best.when) || !fs.existsSync(c.r)) continue;
+    best = c;
+  }
+  return best;
+}
+
 function recycleFind(src, afterMs, size) {
   const root = process.env.PIXELPRESS_RECYCLE || path.join(path.parse(src).root, '$Recycle.Bin');
   let best = null;
@@ -411,6 +450,8 @@ async function undoLastBatch() {
   if (!m || !m.entries || !m.entries.length) return { ok: false, error: 'Nothing to undo' };
   const res = { restored: 0, removed: 0, failed: [] };
   const left = [];
+  const inBin = m.entries.filter((e) => e.kind === 'replace' && !(e.backup && fs.existsSync(e.backup))).map((e) => e.src);
+  const index = inBin.length ? await recycleIndex(inBin, m.when) : new Map();
   for (const e of m.entries.slice().reverse()) {
     try {
       if (e.kind === 'output') {
@@ -425,7 +466,7 @@ async function undoLastBatch() {
       // Replaced original: find it (backup folder on a NAS, otherwise the Recycle Bin).
       let from = null, info = null;
       if (e.backup && fs.existsSync(e.backup)) from = e.backup;
-      else { info = recycleFind(e.src, m.when, e.srcSize); if (info) from = info.r; }
+      else { info = indexFind(index, e.src, e.srcSize); if (info) from = info.r; }
       if (!from) throw new Error('original not found in the Recycle Bin (emptied?) - optimized file kept');
       const aside = e.dest + '.pixelpress-undo';
       const hadDest = fs.existsSync(e.dest);

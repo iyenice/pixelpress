@@ -347,7 +347,8 @@ async function heicDecode(buf) {
   const decoder = new L.HeifDecoder();
   const images = decoder.decode(buf);
   if (!images || !images.length) throw new Error('HEIC: no image found');
-  const img = images[0];
+  // the picture the file declares as its main one (metadata, colour profile and size are read from it)
+  const img = images.find((im) => { try { return !!im.is_primary(); } catch { return false; } }) || images[0];
   let width, height, rgba;
   try {
     width = img.get_width(); height = img.get_height();
@@ -370,14 +371,27 @@ async function heicDecode(buf) {
 }
 
 /** Decoded pixels + metadata -> the work files the encoders read (PNG, and a PPM for MozJPEG). */
-function rasterToInput({ rgba, width, height, hasAlpha, icc, exifTiff, xmp }) {
+function rasterToInput({ rgba, width, height, hasAlpha, icc, exifTiff, xmp, needPpm = true }) {
   const exifSeg = exifTiff ? exifSegment(exifTiff) : null;
   const meta = exifTiff || xmp ? { exifTiff: exifTiff || null, xmp: xmp || null } : null;
-  const png = encodePNG(width, height, rgba, hasAlpha, icc, 1, false, meta);
-  const ppm = Buffer.allocUnsafe(width * height * 3);
-  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) { ppm[j] = rgba[i]; ppm[j + 1] = rgba[i + 1]; ppm[j + 2] = rgba[i + 2]; }
-  const ppmFile = Buffer.concat([Buffer.from(`P6\n${width} ${height}\n255\n`, 'ascii'), ppm]);
+  // stored, not compressed: a work file read once by the encoder (compressing took longer than decoding)
+  const png = encodePNG(width, height, rgba, hasAlpha, icc, 0, false, meta);
+  let ppmFile = null;
+  if (needPpm) {
+    const hdr = Buffer.from(`P6\n${width} ${height}\n255\n`, 'ascii');
+    ppmFile = Buffer.allocUnsafeSlow(hdr.length + width * height * 3);
+    hdr.copy(ppmFile);
+    for (let i = 0, j = hdr.length, n = width * height * 4; i < n; i += 4, j += 3) { ppmFile[j] = rgba[i]; ppmFile[j + 1] = rgba[i + 1]; ppmFile[j + 2] = rgba[i + 2]; }
+  }
   return { png, ppm: ppmFile, width, height, hasAlpha, icc, exifSeg, exifTiff, xmp: xmp || null };
+}
+
+/** RGBA pixels of one TIFF page (an index into the pages UTIF finds). */
+function tiffPixels(head, page) {
+  const UTIF = require('utif2');
+  const ifds = UTIF.decode(head), ifd = ifds[page];
+  UTIF.decodeImage(head, ifd, ifds);
+  return UTIF.toRGBA8(ifd);
 }
 
 async function heicToPng(buf) {
@@ -396,4 +410,4 @@ function encodePNGraw(width, height, c, data, icc, level = 1, meta = null) {
   parts.push(chunk('IDAT', zlib.deflateSync(raw, { level })), chunk('IEND', Buffer.alloc(0)));
   return Buffer.concat(parts);
 }
-module.exports = { heicToPng, heicDecode, rasterToInput, heifMetadata, resetOrientation, encodePNG, encodePNGraw, exifSegment };
+module.exports = { heicToPng, heicDecode, tiffPixels, rasterToInput, heifMetadata, resetOrientation, encodePNG, encodePNGraw, exifSegment };

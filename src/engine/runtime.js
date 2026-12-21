@@ -14,6 +14,15 @@ const APP_VERSION = (() => {
 const NULDEV = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const CHILDREN = new Set(); // running encoder/scorer processes, so Cancel can stop them
 
+// Stop button: while a batch is being stopped no new encoder is started and every wait ends, so
+// only photos already being written are finished.
+let stopping = false;
+const stopHooks = [];
+const isStopping = () => stopping;
+const onStop = (fn) => { stopHooks.push(fn); };
+const stoppedError = () => new Error('Stopped - original untouched');
+function setStopping(on) { stopping = !!on; if (stopping) { killChildren(); for (const f of stopHooks) { try { f(); } catch {} } } }
+
 let binmap = null;
 let binRoot = path.join(__dirname, '..', '..', 'bin');
 
@@ -65,6 +74,7 @@ function runRaw(name, args, cwd, timeoutMs, noCancel = false) {
   return new Promise((resolve) => {
     let out = '', err = '';
     let p;
+    if (stopping && !noCancel) return resolve({ code: -1, out, err: 'stopped' });
     try { p = spawn(exe(name), args, { cwd, windowsHide: true }); }
     catch (e) { return resolve({ code: -1, out, err: String(e) }); }
     if (!noCancel) {
@@ -133,7 +143,8 @@ async function memGuard(dims, sampleBytesPerPx = 3, { waitMs = 60000 } = {}) {
     throw new Error(`Too large to process safely on this PC (${Math.round(mp)} MP needs about ${gb(need)} GB; this PC has ${gb(os.totalmem())} GB) - not processed, original untouched`);
   }
   const enough = () => os.freemem() >= need * 1.1;
-  for (let t = 0; !enough() && t < waitMs; t += 1000) await new Promise((r) => setTimeout(r, 1000));
+  for (let t = 0; !enough() && t < waitMs && !stopping; t += 1000) await new Promise((r) => setTimeout(r, 1000));
+  if (stopping) throw stoppedError();
   if (!enough()) {
     throw new Error(`Not enough free memory right now (${Math.round(mp)} MP needs about ${gb(need)} GB, ${gb(os.freemem())} GB free) - not processed, original untouched; close other programs and run it again`);
   }
@@ -230,6 +241,10 @@ module.exports = {
   runRaw,
   tail,
   killChildren,
+  isStopping,
+  onStop,
+  stoppedError,
+  setStopping,
   acquire,
   release,
   slotted,

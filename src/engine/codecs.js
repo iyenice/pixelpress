@@ -6,6 +6,7 @@ const fsp = fs.promises;
 const os = require('os');
 const { spawn } = require('child_process');
 const heic = require('../heic');
+const offload = require('./offload');
 const {
   NULDEV,
   CHILDREN,
@@ -527,7 +528,7 @@ async function buildCandidates(file, opts, onStage) {
 }
 
 async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpeg, ext, tmp, kind }) {
-  const pol = metaPolicy(opts);
+  const pol = metaPolicy(opts), fmtsIn = opts.formats || {};
   const note = (t) => { (ctx.notes = ctx.notes || []).push(t); };
   const ctx = { tmp, inName: 'in' + (isJpeg ? '.jpg' : '.png'), isJpeg, wasJpeg: isJpeg, isHeic, opts };
   ctx.gates = qualityGates(opts);
@@ -560,7 +561,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     else if (kind === 'webp') await memGuard(foreignDims(head), 4);
     // TIFF: checked in decodeTiff, once the page to convert and its sample size are known
     onStage(kind === 'webp' ? 'Decoding WebP' : kind === 'tiff' ? 'Decoding TIFF' : 'Decoding HEIC');
-    let raw = kind === 'webp' ? await decodeWebp(head, tmp) : kind === 'tiff' ? await decodeTiff(head) : await heic.heicDecode(head);
+    let raw = kind === 'webp' ? await decodeWebp(head, tmp) : kind === 'tiff' ? await decodeTiff(head) : await offload.heicDecode(head);
     if (raw.pages > 1) note(`TIFF with ${raw.pages} pages - only the largest picture was converted`);
     let segs = [raw.exifTiff ? exifSegOf(raw.exifTiff) : null, raw.xmp ? xmpSegOf(raw.xmp) : null, ...(raw.icc ? iccSegments(raw.icc) : [])].filter(Boolean);
     let exifTooBig = !!(raw.exifTiff && !segs.some((x) => segIs(x, 0xe1, 'Exif\0')));
@@ -584,9 +585,11 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
     if (kind !== 'heic') segs = exifSetDims(segs, raw.width, raw.height); // TIFF/WebP camera data may describe another size
     const exifNow = segs.find((x) => segIs(x, 0xe1, 'Exif\0')), xmpNow = segs.find((x) => segIs(x, 0xe1, 'http://ns.adobe.com/xap/1.0/\0'));
-    const h = heic.rasterToInput({ ...raw, exifTiff: exifNow ? exifNow.buf.subarray(10) : (exifTooBig ? raw.exifTiff : null), xmp: xmpNow ? xmpNow.buf.subarray(33) : null });
+    // Only MozJPEG and the crop check read the PPM: Instant with Jpegli does without it.
+    const needPpm = !!(fmtsIn.mozjpeg && !(ctx.speed.oneShot && fmtsIn.jpegli)) || opts.instantCheck === true || opts.cropSearch === true;
+    const h = await offload.rasterToInput({ ...raw, needPpm, exifTiff: exifNow ? exifNow.buf.subarray(10) : (exifTooBig ? raw.exifTiff : null), xmp: xmpNow ? xmpNow.buf.subarray(33) : null });
     await fsp.writeFile(path.join(tmp, ctx.inName), h.png);
-    await fsp.writeFile(path.join(tmp, 'src.ppm'), h.ppm);
+    if (h.ppm) await fsp.writeFile(path.join(tmp, 'src.ppm'), h.ppm);
     ctx.metaSegs = segs;
     if (h.exifTiff) {
       await fsp.writeFile(path.join(tmp, 'exif.bin'), Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), h.exifTiff]));
@@ -643,8 +646,9 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         if (doRotate && !rz0 && isJpeg && !ctx.quirk && !jpegNeedsDecode(head) && JPEGTRAN_ORIENT[o]) {
           const rotPath = path.join(tmp, 'rot.jpg');
           const runJt = (withRev) => slotted(1, () => run('jpegtran', [...(withRev ? ['-revert'] : []), '-perfect', '-copy', 'icc', ...JPEGTRAN_ORIENT[o], '-outfile', 'rot.jpg', ctx.inName], tmp));
-          let jr = await runJt(jpegtranHasRevert);
-          if (jr.code !== 0 && jpegtranHasRevert && /revert|usage/i.test(jr.err)) {
+          const withRevert = jpegtranHasRevert; // another photo may clear the flag while this one runs
+          let jr = await runJt(withRevert);
+          if (jr.code !== 0 && withRevert && /revert|usage/i.test(jr.err)) {
             jpegtranHasRevert = false;
             jr = await runJt(false);
           }
@@ -699,7 +703,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
                 ctx.exifFile = 'exif.bin';
               }
               // MozJPEG and the crop check read a PPM; Instant (Jpegli only) does not need it.
-              const needPpm = !ctx.speed.oneShot || opts.instantCheck === true;
+              const needPpm = !ctx.speed.oneShot || opts.instantCheck === true || !fmtsIn.jpegli;
               if (needPpm) await fsp.writeFile(path.join(tmp, 'src.ppm'), Buffer.concat([Buffer.from(`${up.c === 1 ? 'P5' : 'P6'}\n${up.w} ${up.h}\n255\n`, 'ascii'), up.data]));
               await fsp.rm(path.join(tmp, 'raw.pnm'), { force: true });
               ctx.inName = 'in.png'; ctx.isJpeg = false; ctx.ppm = needPpm ? 'src.ppm' : null; if (doRotate) ctx.rotated = o; ctx.dims = { w: up.w, h: up.h };
@@ -894,7 +898,7 @@ const summarize = (cands) => cands.map((c) => ({
 /** Lossless repack of a JPEG: same decoded pixels, smaller file (optimized Huffman tables,
  *  progressive scans). Metadata and HDR gain map are carried over as in the lossy path.
  *  Returns the file name inside tmp, or null if not possible or not proven identical. */
-async function losslessRepack(src, tmp, opts) {
+async function losslessRepack(src, tmp, opts, srcSize = 0) {
   try {
     const buf = await fsp.readFile(src);
     if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
@@ -909,13 +913,6 @@ async function losslessRepack(src, tmp, opts) {
       coreBuf = spliceApp14(coreBuf, app14);
       await fsp.writeFile(path.join(tmp, 'll_core.jpg'), coreBuf);
     }
-    // Proof: both files must decode to exactly the same pixels.
-    const d1 = await slotted(1, () => run('djpeg', ['-outfile', 'll_a.pnm', 'll_in.jpg'], tmp));
-    const d2 = await slotted(1, () => run('djpeg', ['-outfile', 'll_b.pnm', 'll_core.jpg'], tmp));
-    if (d1.code !== 0 || d2.code !== 0) return null;
-    const [h1, h2] = await Promise.all([sha256File(path.join(tmp, 'll_a.pnm')), sha256File(path.join(tmp, 'll_b.pnm'))]);
-    await fsp.rm(path.join(tmp, 'll_a.pnm'), { force: true }); await fsp.rm(path.join(tmp, 'll_b.pnm'), { force: true });
-    if (h1 !== h2) return null;
     let mpf0 = extractMpf(buf), trailer = jpegTrailer(buf, mpf0), segs = metaSegmentsFromJpeg(buf) || [], stripped = false;
     const pol = metaPolicy(opts);
     if (pol !== 'all') {
@@ -926,6 +923,17 @@ async function losslessRepack(src, tmp, opts) {
       }
     }
     const out = finalizeJpeg({ metaSegs: segs, mpf: mpf0, trailer, gates: { target: 'lossless' } }, coreBuf);
+    // Too little saved and nothing to remove: the result would not be used, so skip the proof
+    // (two full decodes), which is most of the time spent on a photo that is kept as it is.
+    const limit = srcSize * (1 - Math.max(0, opts.minLosslessSavings ?? 2) / 100);
+    if (srcSize && !stripped && (opts.losslessFallback === false || out.length > limit)) return null;
+    // Proof: both files must decode to exactly the same pixels.
+    const [d1, d2] = await Promise.all([['ll_a.pnm', 'll_in.jpg'], ['ll_b.pnm', 'll_core.jpg']]
+      .map((x) => slotted(1, () => run('djpeg', ['-outfile', ...x], tmp))));
+    if (d1.code !== 0 || d2.code !== 0) return null;
+    const [h1, h2] = await Promise.all([sha256File(path.join(tmp, 'll_a.pnm')), sha256File(path.join(tmp, 'll_b.pnm'))]);
+    await fsp.rm(path.join(tmp, 'll_a.pnm'), { force: true }); await fsp.rm(path.join(tmp, 'll_b.pnm'), { force: true });
+    if (h1 !== h2) return null;
     await fsp.writeFile(path.join(tmp, 'll.jpg'), out);
     return { file: 'll.jpg', size: out.length, dims: imageDims(buf), stripped };
   } catch { return null; }

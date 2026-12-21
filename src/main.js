@@ -83,7 +83,7 @@ async function dropSession(id) {
   if (s) { sessions.delete(id); await fsp.rm(s.tmp, { recursive: true, force: true }).catch(() => {}); }
 }
 
-app.on('will-quit', () => { for (const s of sessions.values()) { try { fs.rmSync(s.tmp, { recursive: true, force: true }); } catch {} } });
+app.on('will-quit', () => { runtime.killChildren(); for (const s of sessions.values()) { try { fs.rmSync(s.tmp, { recursive: true, force: true }); } catch {} } });
 
 /** Browser-viewable preview of a candidate (JPEG XL decoded to PNG via djxl). */
 async function previewPath(s, c) {
@@ -174,7 +174,7 @@ ipcMain.handle('analyze', async (e, { file, opts, prevId }) => {
     const pick = b.winner && !codecs.qualityProblem(b.winner, b.ctx) ? b.winner.key : null;
     return { ok: true, id, candidates: cands, winnerKey: pick, errors: [...b.errors, ...(b.notes || [])], original: path.join(b.tmp, b.ctx.inName) };
   } catch (err) {
-    return { ok: false, id, error: String(err.message || err) };
+    return { ok: false, id, error: runtime.friendlyError(err) };
   } finally {
     runtime.memRelease(got);
   }

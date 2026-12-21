@@ -12,7 +12,9 @@ const {
   memRelease,
   mkWorkDir,
   logLine,
-  killChildren,
+  isStopping,
+  stoppedError,
+  setStopping,
   friendlyError,
 } = require('./runtime');
 const {
@@ -79,6 +81,7 @@ async function compressOne(file, opts, outRoot, onStage) {
     const need = memEstimate(head && (imageDims(head) || foreignDims(head)), opts.speed);
     onStage('Waiting for memory');
     const got = await memAcquire(need);
+    if (isStopping()) { memRelease(got); throw stoppedError(); }
     onStage('Reading file'); // the memory wait is over: never leave that label on a photo that is being worked on
     try { return await compressOneInner(file, opts, outRoot, onStage); } finally { memRelease(got); }
   });
@@ -95,7 +98,8 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     if ((opts.losslessFallback !== false || pol !== 'all') && /\.(jpe?g|jfif)$/i.test(keepExt || src)) {
       onStage('Lossless repack');
       if (!tmp) tmp = await mkWorkDir();
-      const ll = await losslessRepack(src, tmp, opts);
+      const ll = await losslessRepack(src, tmp, opts, file.size);
+      if (isStopping()) throw stoppedError(); // a stopped check proves nothing: leave the photo for the next run
       const saves = ll && opts.losslessFallback !== false && ll.size <= file.size * (1 - Math.max(0, opts.minLosslessSavings ?? 2) / 100);
       if (ll && (saves || ll.stripped)) {
         if (ll.stripped) { const t = pol === 'none' ? 'Metadata removed (colour profile kept)' : 'Location data removed'; if (!note.includes(t)) note = [...note, t]; }
@@ -154,6 +158,8 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     try { b = await buildCandidates(file, opts, onStage); }
     catch (e) { if (e.keepLossless) return await keepOrRepack([e.message]); throw e; }
     tmp = b.tmp;
+    // Stop cuts encoders and checks short: what is left is not a fair result, so nothing is written.
+    if (isStopping()) throw stoppedError();
     const { candidates, ext } = b;
     const failures = b.errors; // encoder failures and rejected results only
     const errors = [...b.errors, ...(b.notes || [])]; // everything shown with the result
@@ -236,9 +242,11 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
 }
 
 let cancelFlag = false;
+let batchRunning = false;
 function cancelBatch() {
+  if (!batchRunning) return; // nothing to stop
   cancelFlag = true;
-  killChildren();
+  setStopping(true);
 }
 
 /** One batch at a time: a batch owns the journal, the undo list, the reserved names and the
@@ -251,7 +259,7 @@ function runBatch(files, opts, outRoot, send) {
 }
 
 async function runBatchNow(files, opts, outRoot, send) {
-  cancelFlag = false;
+  cancelFlag = false; batchRunning = true;
   clearReservedPaths();
   journalStart(files.length, opts.outputMode);
   initUndoLog();
@@ -278,6 +286,7 @@ async function runBatchNow(files, opts, outRoot, send) {
   let entries = [];
   try { await Promise.all(Array.from({ length: workers }, worker)); }
   finally {
+    batchRunning = false; setStopping(false);
     // Also when something unexpected stopped the batch: dates set, journal closed, and every
     // file already changed stays undoable.
     await flushDates().catch(() => {}); clearDateQueue();

@@ -5,7 +5,7 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
-const { run, slotted, memGuard } = require('./runtime');
+const { run, slotted, memGuard, isStopping } = require('./runtime');
 const { segIs, jpegSegments, jpegEnd, orientPixels, ISO_GAINMAP } = require('./media');
 const heic = require('../heic');
 
@@ -511,7 +511,7 @@ async function decodeTiff(head) {
     throw new Error('TIFF is cut off or damaged - original left untouched');
   }
   let rgba;
-  try { UTIF.decodeImage(head, ifd, ifds); rgba = UTIF.toRGBA8(ifd); } catch { throw new Error('TIFF compression not supported or data damaged - original left untouched'); }
+  try { rgba = await require('./offload').tiffPixels(head, ifds.indexOf(ifd)); } catch (e) { if (isStopping()) throw e; throw new Error('TIFF compression not supported or data damaged - original left untouched'); }
   if (!rgba || rgba.length < width * height * 4) throw new Error('TIFF could not be decoded - original left untouched');
   const data = Buffer.from(rgba.buffer, rgba.byteOffset, width * height * 4);
   let hasAlpha = false;
