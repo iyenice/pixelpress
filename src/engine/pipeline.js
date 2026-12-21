@@ -70,6 +70,10 @@ async function jpegNeedsStrip(src, pol) {
   return !!((mpf && !mpf.invalid) || jpegTrailer(buf, mpf));
 }
 
+/** A photo that is kept as it is gets no copy in the output folder: when originals are replaced (it is
+ *  already where it belongs), or when "also copy photos that can't be made smaller" is off. */
+const staysInPlace = (opts) => opts.outputMode === 'overwrite' || opts.copyKept === false;
+
 async function compressOne(file, opts, outRoot, onStage) {
   return serializeSrc(file.path, async () => {
     let head = null;
@@ -115,7 +119,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
       }
     }
     if (await jpegNeedsStrip(src, pol)) throw new Error(NO_STRIP); // never hand back a copy that still carries what was to be removed
-    if (opts.outputMode === 'overwrite') return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note, ...extra };
+    if (staysInPlace(opts)) return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note, ...extra };
     const dest = await copyKeptOriginal(src, jext, opts, outRoot);
     return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note, ...extra };
   };
@@ -135,7 +139,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
         if (by) {
           const note = [`Already optimized by ${by} - kept as is (re-compressing would add loss)`];
           if (metaPolicy(opts) !== 'all') return await keepOrRepack(note, { alreadyOptimized: by }, [], jExt);
-          if (opts.outputMode === 'overwrite') return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: [], errors: note, alreadyOptimized: by };
+          if (staysInPlace(opts)) return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: [], errors: note, alreadyOptimized: by };
           const dest = await copyKeptOriginal(src, jExt, opts, outRoot);
           return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: [], errors: note, alreadyOptimized: by };
         }
@@ -187,7 +191,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
         if (b.ctx.resized) return { ok: false, error: 'Not resized: no enabled format can store this picture (transparency) - original left untouched', candidates: summary };
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
         const note = ['No enabled format supports this image (transparency) - original kept'];
-        if (opts.outputMode === 'overwrite') return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
+        if (staysInPlace(opts)) return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
         const dest = await copyKeptOriginal(src, ext, opts, outRoot);
         return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
       }
@@ -197,7 +201,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
         const note = ['No result passed the quality check at this target - original kept', ...errors];
         if (!b.ctx.isHeic && sniffExt(ext)) return await keepOrRepack(note, {}, summary, ext.toLowerCase() === '.jfif' ? '.jpg' : ext);
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
-        if (opts.outputMode === 'overwrite') return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
+        if (staysInPlace(opts)) return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
         const dest = await copyKeptOriginal(src, ext, opts, outRoot);
         return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
       }
@@ -218,7 +222,7 @@ async function compressOneInner(file, opts, outRootIn, onStage) {
     }
     const srcStat = await fsp.stat(src);
     if (keptOriginal && !b.ctx.isHeic && /\.(jpe?g|jfif)$/i.test(ext)) return await keepOrRepack(errors, {}, summary, outExt);
-    if (opts.outputMode === 'overwrite' && keptOriginal) {
+    if (keptOriginal && staysInPlace(opts)) {
       return { ok: true, dest: src, newSize, keptOriginal, winner: null, candidates: summary, errors };
     }
     if (!keptOriginal) {

@@ -11,7 +11,7 @@ const { runBatch } = require('./pipeline');
 const DEFAULT_OPTS = {
   mode: 'smart', speed: 'instant', target: 80, formats: { jpegli: true, mozjpeg: true, webp: false, avif: false, jxl: false },
   compatMargin: 10, pngLossy: false, heicAlwaysConvert: false, autoRotate: true, outputMode: 'sub', progressive: true, progressiveLevel: 'auto', chroma444: false, resize: null, metadata: 'all',
-  keepDates: true, threads: 4, avifSpeed: 6, oxipngLevel: 3, minSavings: 5, skipBelowQuality: 75,
+  keepDates: true, copyKept: true, threads: 4, avifSpeed: 6, oxipngLevel: 3, minSavings: 5, skipBelowQuality: 75,
 };
 
 const CLI_HELP = `PixelPress command line
@@ -33,6 +33,7 @@ Options
   --jobs <n>           photos processed at the same time (default: CPU cores, max 16)
   --min-saving <n>     keep the original if the saving is under n percent (default 5)
   --skip-below <n>     do not re-compress JPEGs below this quality (default 75, 0 = off)
+  --skip-kept          do not copy photos that could not be made smaller to the output folder
   --no-rotate          do not turn rotated photos upright
   --report <file>      write a report (.csv or .json)
   --quiet              only print the summary
@@ -60,6 +61,7 @@ function parseCli(argv) {
     else if (a === '--metadata') { const v = next(); if (!['all', 'no-location', 'none'].includes(v)) throw new Error('--metadata must be all, no-location or none'); o.opts.metadata = v; }
     else if (a === '--min-saving') o.opts.minSavings = num(next(), 0, 50, '--min-saving');
     else if (a === '--skip-below') o.opts.skipBelowQuality = num(next(), 0, 95, '--skip-below');
+    else if (a === '--skip-kept') o.opts.copyKept = false;
     else if (a === '--no-rotate') o.opts.autoRotate = false;
     else if (a === '--report') o.report = path.resolve(next());
     else if (a === '--quiet') o.quiet = true;

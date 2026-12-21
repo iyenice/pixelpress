@@ -11,7 +11,7 @@ const LS = 'pixelpress.settings.v4';
 const defaults = {
   mode: 'smart', speed: 'instant', target: 80, formats: { jpegli: true, mozjpeg: true, webp: false, avif: false, jxl: false },
   compatMargin: 10, pngLossy: false, heicAlwaysConvert: false, autoRotate: true, outputMode: 'sub', progressive: true, progressiveLevel: 'auto', chroma444: false,
-  keepDates: true, threads: 4, avifSpeed: 6, oxipngLevel: 3, minSavings: 5, skipBelowQuality: 75,
+  keepDates: true, copyKept: true, threads: 4, avifSpeed: 6, oxipngLevel: 3, minSavings: 5, skipBelowQuality: 75,
   resize: { mode: 'none', value: 2048 }, metadata: 'all',
 };
 const RESIZE_MODES = ['none', 'long', 'width', 'height', 'percent', 'mp'];
@@ -57,6 +57,7 @@ function sanitizeSettings(raw) {
     progressiveLevel: normProg(r.progressiveLevel),
     chroma444: toBool(r.chroma444, defaults.chroma444),
     keepDates: toBool(r.keepDates, defaults.keepDates),
+    copyKept: toBool(r.copyKept, defaults.copyKept),
     threads: clampInt(r.threads, 1, 64, defaults.threads),
     avifSpeed: clampInt(r.avifSpeed, 0, 10, defaults.avifSpeed),
     oxipngLevel: clampInt(r.oxipngLevel, 1, 6, defaults.oxipngLevel),
@@ -201,6 +202,7 @@ progSel.addEventListener('change', () => { S.progressiveLevel = normProg(progSel
 check('progressive', 'progressive', syncProgLevel);
 check('chroma444', 'chroma444');
 check('keepDates', 'keepDates');
+check('copyKept', 'copyKept');
 check('autoRotate', 'autoRotate');
 slider('minSavings', 'minSavings', 'minSavVal', (v) => v + '%');
 slider('skipBelowQuality', 'skipBelowQuality', 'skipQVal', (v) => (+v ? v : 'off'));
@@ -301,6 +303,9 @@ paintPresetBox();
 const outSel = $('outputMode');
 outSel.value = S.outputMode === 'overwrite' ? 'overwrite' : 'sub';
 S.outputMode = outSel.value;
+// Replacing originals never makes copies, so the choice does not apply there.
+const syncCopyKept = () => { $('copyKept').disabled = outSel.value === 'overwrite'; };
+syncCopyKept();
 async function pickOutputFolder() {
   try {
     const p = await API.pickOutput();
@@ -320,7 +325,7 @@ outSel.addEventListener('change', async () => {
   } else {
     $('outFolder').hidden = true;
   }
-  S.outputMode = outSel.value; save();
+  S.outputMode = outSel.value; save(); syncCopyKept();
 });
 $('outFolder').addEventListener('click', pickOutputFolder);
 $('outFolder').addEventListener('keydown', (e) => {

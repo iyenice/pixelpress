@@ -59,6 +59,18 @@ const BIN = process.env.PIXELPRESS_BINMAP ? JSON.parse(process.env.PIXELPRESS_BI
     const again = await m.runBatch(files.slice(0, 1), { ...O, speed: 'instant' }, path.join(T, 'out2'), () => {});
     check('the next batch runs normally', again.results[0].status === 'done' && !again.cancelled);
 
+    // ---- "Also copy photos that can't be made smaller" switched off
+    const kd = path.join(T, 'kept'); fs.mkdirSync(kd); const kp = path.join(kd, 'a.jpg'); fs.copyFileSync(files[0].path, kp);
+    const kf = [{ path: kp, size: fs.statSync(kp).size, rel: '' }], hash0 = sha(fs.readFileSync(kp)), KO = { ...O, speed: 'instant', outputMode: 'sub', minSavings: 99, losslessFallback: false };
+    const k1 = (await m.runBatch(kf, KO, null, () => {})).results[0];
+    check('kept photo is copied by default', k1.keptOriginal && k1.dest !== kp && sha(fs.readFileSync(k1.dest)) === hash0);
+    fs.rmSync(path.join(kd, 'compressed'), { recursive: true });
+    const k2r = await m.runBatch(kf, { ...KO, copyKept: false }, null, () => {}), k2 = k2r.results[0];
+    check('copies off: kept photo stays where it is, no folder and nothing to undo', k2.status === 'done' && k2.keptOriginal && k2.dest === kp && fs.readdirSync(kd).join() === 'a.jpg' && k2r.undoable === 0 && sha(fs.readFileSync(kp)) === hash0);
+    const k3 = (await m.runBatch(kf, { ...KO, minSavings: 5, copyKept: false }, null, () => {})).results[0];
+    check('copies off: a photo that gets smaller is still written', k3.status === 'done' && !k3.keptOriginal && fs.readdirSync(path.join(kd, 'compressed')).join() === 'a.jpg');
+    check('command line: --skip-kept', m.parseCli(['a.jpg', '--skip-kept']).opts.copyKept === false && m.parseCli(['a.jpg']).opts.copyKept === true);
+
     // ---- lossless repack: a result that is too small a saving is dropped before the slow proof
     const dir = fs.mkdtempSync(path.join(T, 'll-')); const src = need('iphone17_12mp.jpg'), size = fs.statSync(src).size;
     const full = await C.losslessRepack(src, dir, {});

@@ -22,6 +22,8 @@ How to use
 - Drop photos or folders on the window (Batch tab) and press Optimize. Results go to a
   "compressed" folder next to the originals, to a folder you choose (keeping the folder
   structure), or replace the originals (the originals go to the Recycle Bin).
+- Photos that can't be made smaller are copied to that folder unchanged, so it holds the whole
+  set. Switch off "Also copy photos that can't be made smaller" to get only the smaller ones.
 - Undo last batch removes the outputs, or puts replaced originals back from the Recycle Bin.
 - Single image tab: one photo, every encoder's result side by side, a before/after slider,
   Save or Save as.

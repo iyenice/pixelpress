@@ -57,13 +57,13 @@ select:disabled{opacity:.45;cursor:default}
 .drop-sub{color:var(--muted);margin-top:4px}
 
 .list-wrap{flex:1;overflow:auto;margin:0;border:2px solid transparent}
-.list{display:block;width:100%;min-width:860px}
+.list{display:block;width:100%;min-width:888px}
 /* Rows are laid out as independent grids with fixed column widths instead of one big table:
    a row that changes no longer makes the browser re-measure every other row, the columns can
    never jump, and rows scrolled out of view are skipped. This removes the flicker on long lists. */
 .list thead{display:block;position:sticky;top:0;z-index:1;background:var(--bg);border-bottom:1px solid var(--line)}
 .list tbody{display:block}
-.list tr{display:grid;grid-template-columns:minmax(0,1fr) 84px 84px 66px 124px 60px 132px 186px;align-items:center}
+.list tr{display:grid;grid-template-columns:minmax(0,1fr) 84px 84px 66px 124px 60px 132px 214px;align-items:center}
 .list tbody tr{height:52px;border-bottom:1px solid #1b1f2a;content-visibility:auto;contain-intrinsic-size:auto 52px}
 .list th{text-align:left;font-weight:600;color:var(--muted);font-size:11px;letter-spacing:.05em;text-transform:uppercase;padding:10px 12px}
 .list td{padding:6px 12px;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
