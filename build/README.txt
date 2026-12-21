@@ -55,7 +55,7 @@ Presets
   "Default" restores the factory settings.
 
 What is kept
-- EXIF, XMP, IPTC and colour profiles; iPhone and Android HDR gain maps (rotated or resized with
+- EXIF, XMP, IPTC, comments and colour profiles; iPhone and Android HDR gain maps (rotated or resized with
   the photo); data stored after the image (Samsung extras, Android motion photos); "Date
   modified" and "Date created".
 - Auto-rotate (on by default, Advanced): photos with a rotation tag are turned upright for real
@@ -70,12 +70,16 @@ Safety
   "PixelPress originals" folder next to it.
 - Damaged or cut-off JPEGs, WebPs and TIFFs are refused with a message, never re-encoded.
 - CMYK print files are never converted to RGB. A crash mid-batch is cleaned up on the next start.
+- A photo that another program changes while PixelPress is working on it is left as it is.
 
 Inputs
 - JPEG, HEIC/HEIF, PNG, WebP and TIFF. HEIC, WebP and TIFF are converted to JPEG (only if smaller,
   unless "Convert HEIC, WebP and TIFF to JPEG even if larger" is ticked).
-- Not supported: animated WebP; CMYK, Lab or floating-point TIFF; for multi-page TIFF only the
-  largest picture is used.
+- Not supported (left untouched, with a message): animated WebP; TIFF in CMYK, Lab, floating point,
+  4-bit gray, separate colour planes, BigTIFF, or compressed with Zstandard, LZMA, WebP or JPEG 2000;
+  HEIC with wide-gamut or HDR colours but no colour profile.
+- Of a TIFF or HEIC with several pictures only the largest / main one is converted. In "Replace
+  originals" mode such a file is kept as it is, so nothing is lost.
 
 Command line
   pixelpress.cmd <files or folders> [--out folder | --replace] [--speed instant|fast|balanced|max]
@@ -86,6 +90,7 @@ Command line
 
 Known limits
 - HEIC to JPEG does not keep the HDR layer.
+- Damage inside a HEIC picture that its decoder does not report cannot be detected.
 - Balanced and Maximum: the Butteraugli check skips up to 511 px at the right and bottom edge.
 - Undo covers the last batch only; Single image saves are not recorded.
 - Live Photo pairs (photo + video) are not handled.

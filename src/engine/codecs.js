@@ -17,6 +17,7 @@ const {
   tail,
   slotted,
   mkWorkDir,
+  RM_DIR,
   readSource,
   sha256File,
   memGuard,
@@ -28,6 +29,11 @@ const {
   jpegOrientation,
   segIs,
   metaSegmentsFromJpeg,
+  otherSegments,
+  optimizedBy,
+  jfifDensity,
+  pngHasText,
+  pngIsAnimated,
   iccSegments,
   transplantJpegMetadata,
   jpegTrailer,
@@ -53,7 +59,7 @@ const {
   looksLikeGraphic,
 } = require('./media');
 const {
-  WEBP_EXT, TIFF_EXT, resizeTarget, resample, metaPolicy, applyMetaPolicy, minimalExifTiff, exifSetDims, exifSegOf, xmpSegOf,
+  WEBP_EXT, TIFF_EXT, resizeTarget, resample, metaPolicy, applyMetaPolicy, stripMpfPlaces, minimalExifTiff, exifSetDims, exifSegOf, xmpSegOf,
   rewriteJpegMeta, decodeWebp, decodeTiff, foreignDims,
 } = require('./inputs');
 
@@ -267,7 +273,7 @@ const LOSSLESS = {
     label: 'PNG (oxipng)', ext: '.png', family: 'png', forPng: true,
     encode: (ctx, out) => {
       const raw = ctx.opts.oxipngLevel != null && Number.isFinite(+ctx.opts.oxipngLevel) ? +ctx.opts.oxipngLevel : 2;
-      return run('oxipng', ['-o', String(Math.min(6, Math.max(0, Math.round(raw)))), '--strip', ctx.metaStripped ? 'all' : 'safe', '--alpha', '-q', '--out', out, ctx.inName], ctx.tmp);
+      return run('oxipng', ['-o', String(Math.min(6, Math.max(0, Math.round(raw)))), ...(metaPolicy(ctx.opts) === 'all' ? ['--strip', 'caBX,dSIG'] /* signatures: void once the file is rewritten */ : ['--strip', ctx.metaStripped ? 'all' : 'safe']), '--alpha', '-q', '--out', out, ctx.inName], ctx.tmp);
     },
   },
   jxl: {
@@ -525,7 +531,7 @@ async function buildCandidates(file, opts, onStage) {
     : (lowExt === '.png' ? rawExt : '.png');
   const tmp = await mkWorkDir();
   try { return await buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpeg, ext, tmp, kind }); }
-  catch (e) { await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {}); throw e; } // never leave temp files behind
+  catch (e) { await fsp.rm(tmp, RM_DIR).catch(() => {}); throw e; } // never leave temp files behind
 }
 
 async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpeg, ext, tmp, kind }) {
@@ -537,7 +543,8 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
   if (isJpeg) {
     // Refuse damaged JPEGs instead of re-encoding the decoder's grey fill into a new file.
     if (head.length < 4 || head[0] !== 0xff || head[1] !== 0xd8) throw new Error('Not a valid JPEG file');
-    ctx.metaSegs = metaSegmentsFromJpeg(head) || [];
+    ctx.metaSegs = [...(metaSegmentsFromJpeg(head) || []), ...otherSegments(head)];
+    if (pol !== 'none') ctx.density = jfifDensity(head);
     const needGraphic = opts.detectGraphics !== false && !exifMake(ctx.metaSegs);
     // Full read of the compressed data (1/8 scale, or 1/4 PNM when an EXIF-less JPEG also needs
     // the screenshot/graphic check, merging two djpeg passes into one): damaged data would be
@@ -558,14 +565,27 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
   }
   if (isHeic) {
-    if (kind === 'heic') { const hm = heic.heifMetadata(head); await memGuard(hm.dims || imageDims(head), hm.bits > 8 ? 8 : 4); }
+    // Kept as it is instead of being converted: the result would lose or change something for good.
+    const asIs = (m) => Object.assign(new Error(m), { keepLossless: true, notJpeg: true });
+    if (kind === 'heic') {
+      const hm = heic.heifMetadata(head);
+      if (hm.wideColour) throw asIs('This HEIC uses wide-gamut or HDR colours without a colour profile - a JPEG would show them wrongly, so it is not converted');
+      await memGuard(hm.dims || imageDims(head), hm.bits > 8 ? 8 : 4);
+    }
     else if (kind === 'webp') await memGuard(foreignDims(head), 4);
     // TIFF: checked in decodeTiff, once the page to convert and its sample size are known
     onStage(kind === 'webp' ? 'Decoding WebP' : kind === 'tiff' ? 'Decoding TIFF' : 'Decoding HEIC');
     let raw = kind === 'webp' ? await decodeWebp(head, tmp) : kind === 'tiff' ? await decodeTiff(head) : await offload.heicDecode(head);
-    if (raw.pages > 1) note(`TIFF with ${raw.pages} pages - only the largest picture was converted`);
-    let segs = [raw.exifTiff ? exifSegOf(raw.exifTiff) : null, raw.xmp ? xmpSegOf(raw.xmp) : null, ...(raw.icc ? iccSegments(raw.icc) : [])].filter(Boolean);
+    if (raw.pages > 1) {
+      const what = kind === 'tiff' ? `TIFF with ${raw.pages} pages` : `HEIC with ${raw.pages} pictures`;
+      // in replace mode the other pictures would leave the folder together with the original
+      if (opts.outputMode === 'overwrite') throw asIs(`${what} - replacing it would lose the others, so it is not converted`);
+      note(`${what} - only the ${kind === 'tiff' ? 'largest' : 'main'} picture was converted`);
+    }
+    let segs = [raw.exifTiff ? exifSegOf(raw.exifTiff) : null, raw.xmp ? xmpSegOf(raw.xmp) : null, raw.iptc || null, ...(raw.icc ? iccSegments(raw.icc) : [])].filter(Boolean);
     let exifTooBig = !!(raw.exifTiff && !segs.some((x) => segIs(x, 0xe1, 'Exif\0')));
+    if (exifTooBig && pol !== 'none') note('Camera data (EXIF) is over 64 KB and does not fit into a JPEG - not carried over');
+    if (raw.xmp && pol !== 'none' && !segs.some((x) => segIs(x, 0xe1, 'http://ns.adobe.com/'))) note('Extra data (XMP) is over 64 KB and does not fit into a JPEG - not carried over');
     ctx.hadMake = !!exifMake(segs);
     if (pol !== 'all') {
       const r = applyMetaPolicy(segs, pol);
@@ -613,9 +633,11 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     ctx.hadMake = !!exifMake(ctx.metaSegs);
     if (pol !== 'all') {
       const r = applyMetaPolicy(ctx.metaSegs, pol);
-      const extras = isJpeg && pol === 'none' && ((ctx.mpf && !ctx.mpf.invalid) || ctx.trailer);
-      if (r.changed || extras) {
+      const extras = isJpeg ? pol === 'none' && ((ctx.mpf && !ctx.mpf.invalid) || ctx.trailer) : pngHasText(head, pol === 'none');
+      const sec = isJpeg && pol === 'no-location' ? stripMpfPlaces(ctx.mpf) : { changed: false };
+      if (r.changed || extras || sec.changed) {
         ctx.metaSegs = r.segs; ctx.metaStripped = true;
+        if (sec.changed) { ctx.mpf = sec.mpf; ctx.metaSegs = fixContainerLengths(ctx.metaSegs, ctx.mpf.secondaries); }
         if (pol === 'none' && ctx.mpf) ctx.mpf = null; // an HDR layer needs the metadata that describes it
         if (ctx.trailer) { ctx.trailer = null; ctx.notes = (ctx.notes || []).filter((x) => !/^Extra data stored after the image/.test(x)); note('Extra data stored after the image (motion photo, camera extras) removed with the metadata'); }
         // a photo that stays sideways still needs its orientation
@@ -731,7 +753,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     ctx.inName = 'in.png'; ctx.isJpeg = false; ctx.ppm = 'src.ppm';
   }
   // Quality metrics can't judge tiny images (thin strips, icons): use the fixed standard setting.
-  if (ctx.dims && Math.min(ctx.dims.w, ctx.dims.h) < 64 && !ctx.speed.oneShot) ctx.speed = { ...SPEED.instant };
+  if (ctx.dims && Math.min(ctx.dims.w, ctx.dims.h) < 64 && !ctx.speed.oneShot) { ctx.speed = { ...SPEED.instant }; note('Too narrow for the quality check - the standard setting was used, not measured'); }
   const alpha = !isJpeg && pngHasAlpha(head);
   ctx.alpha = alpha;
   // PNG with an embedded colour profile: Chromium's decode may colour-convert, so skip MozJPEG.
@@ -766,10 +788,15 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
           key: 'll_' + key, label: L.label, ext: L.ext, family: L.family, file: out,
           size: (await fsp.stat(path.join(tmp, out))).size, score: 100, setting: 'lossless', lossless: true,
         });
-      } else errors.push(`${L.label}: ${tail(r)}`);
+      } else {
+        // the encoder says little; say it plainly when the picture itself is broken
+        if (key === 'png' && !isJpeg && !isHeic) { try { await require('./safety').verifyOther(path.join(tmp, ctx.inName)); } catch { throw new Error('PNG is damaged or cut off - original left untouched'); } }
+        errors.push(`${L.label}: ${tail(r)}`);
+      }
     }
 
-    const lossyAllowed = opts.mode === 'smart' && (isJpeg || isHeic || opts.pngLossy);
+    const animated = !isJpeg && !isHeic && pngIsAnimated(head); // a lossy copy would keep only the first frame
+    const lossyAllowed = opts.mode === 'smart' && (isJpeg || isHeic || (opts.pngLossy && !animated));
     if (lossyAllowed) {
       let keys = Object.keys(ENCODERS).filter((k) => fmts[k] && (!alpha || ENCODERS[k].alpha));
       if (!mozOk && keys.includes('mozjpeg')) { errors.push('MozJPEG: skipped (PNG has a colour profile)'); keys = keys.filter((k) => k !== 'mozjpeg'); }
@@ -914,16 +941,18 @@ async function losslessRepack(src, tmp, opts, srcSize = 0) {
       coreBuf = spliceApp14(coreBuf, app14);
       await fsp.writeFile(path.join(tmp, 'll_core.jpg'), coreBuf);
     }
-    let mpf0 = extractMpf(buf), trailer = jpegTrailer(buf, mpf0), segs = metaSegmentsFromJpeg(buf) || [], stripped = false;
+    let mpf0 = extractMpf(buf), trailer = jpegTrailer(buf, mpf0), segs = [...(metaSegmentsFromJpeg(buf) || []), ...otherSegments(buf)], stripped = false;
     const pol = metaPolicy(opts);
     if (pol !== 'all') {
       const r = applyMetaPolicy(segs, pol);
-      if (r.changed || (pol === 'none' && ((mpf0 && !mpf0.invalid) || trailer))) {
+      const sec = pol === 'no-location' ? stripMpfPlaces(mpf0) : { changed: false };
+      if (r.changed || sec.changed || (pol === 'none' && ((mpf0 && !mpf0.invalid) || trailer))) {
         segs = r.segs; stripped = true; trailer = null;
+        if (sec.changed) { mpf0 = sec.mpf; segs = fixContainerLengths(segs, mpf0.secondaries); }
         if (pol === 'none') { mpf0 = null; const o = jpegOrientation(buf); if (o > 1 && o <= 8) segs = [exifSegOf(minimalExifTiff(o)), ...segs]; }
       }
     }
-    const out = finalizeJpeg({ metaSegs: segs, mpf: mpf0, trailer, gates: { target: 'lossless' } }, coreBuf);
+    const out = finalizeJpeg({ metaSegs: segs, mpf: mpf0, trailer, density: pol === 'none' ? null : jfifDensity(buf), before: optimizedBy(buf), gates: { target: 'lossless' } }, coreBuf);
     // Too little saved and nothing to remove: the result would not be used, so skip the proof
     // (two full decodes), which is most of the time spent on a photo that is kept as it is.
     const limit = srcSize * (1 - Math.max(0, opts.minLosslessSavings ?? 2) / 100);

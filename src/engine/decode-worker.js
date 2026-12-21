@@ -3,11 +3,12 @@
 // Uses only modules that need no Electron.
 const { parentPort } = require('worker_threads');
 const heic = require('../heic');
+const { tiffPixels } = require('../tiff');
 
 const asBuf = (u) => (u ? Buffer.from(u.buffer, u.byteOffset, u.byteLength) : null);
 const OPS = {
   heicDecode: async ({ head }) => heic.heicDecode(asBuf(head)),
-  tiffPixels: async ({ head, page }) => ({ rgba: heic.tiffPixels(asBuf(head), page) }),
+  tiffPixels: async ({ head, page }) => ({ rgba: tiffPixels(asBuf(head), page) }),
   rasterToInput: async (r) => heic.rasterToInput({ ...r, rgba: asBuf(r.rgba), icc: asBuf(r.icc), exifTiff: asBuf(r.exifTiff), xmp: asBuf(r.xmp) }),
 };
 

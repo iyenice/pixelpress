@@ -61,7 +61,7 @@ function readUIntN(buf, off, n, end = buf.length) {
 
 /** Returns { icc: Buffer|null, exif: Buffer|null (TIFF header onward) } */
 function heifMetadata(buf) {
-  const res = { icc: null, exif: null, dims: null, bits: 8 };
+  const res = { icc: null, exif: null, xmp: null, dims: null, bits: 8, wideColour: false };
   try {
     if (!buf) return res;
     if (!Buffer.isBuffer(buf)) {
@@ -84,7 +84,7 @@ function heifMetadata(buf) {
     }
 
     // item types
-    const items = {};
+    const items = {}, mimes = {};
     const iinf = get('iinf');
     if (iinf && iinf.end - iinf.body >= 4) {
       const v = buf[iinf.body];
@@ -99,6 +99,7 @@ function heifMetadata(buf) {
           if (typeOff + 4 > infe.end) continue;
           const id = iv === 2 ? buf.readUInt16BE(infe.body + 4) : buf.readUInt32BE(infe.body + 4);
           items[id] = buf.toString('latin1', typeOff, typeOff + 4);
+          if (items[id] === 'mime') mimes[id] = buf.toString('latin1', typeOff + 4, infe.end); // name \0 content type \0
         }
       }
     }
@@ -175,40 +176,36 @@ function heifMetadata(buf) {
 
     // EXIF item: prefer the Exif item linked to the primary image via iref `cdsc`, else first Exif item.
     // Payload format: 4-byte offset to TIFF header, then (optionally "Exif\0\0") TIFF data.
+    const idat = get('idat');
+    const itemData = (id, max) => {
+      const entry = id != null ? loc[id] : null, m = entry && entry.dref === 0 ? entry.method : -1;
+      if (!entry || !(m === 0 || (m === 1 && idat))) return null;
+      const baseOff = m === 1 ? idat.body : 0, maxEnd = m === 1 ? idat.end : buf.length, parts = [];
+      let total = 0;
+      for (const [o, l] of entry.ext) {
+        const s = baseOff + o;
+        if (o < 0 || l <= 0 || s < baseOff || s > maxEnd || l > maxEnd - s) continue;
+        total += l; if (total > max) return null;
+        parts.push(buf.subarray(s, s + l));
+      }
+      return parts.length ? Buffer.concat(parts, total) : null;
+    };
+    // XMP (title, rating, keywords): the RDF item that describes the main picture.
+    try {
+      const xmpId = primaryCdsc.find((id) => items[id] === 'mime' && /\0application\/rdf\+xml/.test(mimes[id] || ''));
+      if (xmpId != null) res.xmp = itemData(xmpId, MAX_EXIF_BYTES);
+    } catch { /* best effort */ }
     try {
       const exifId = primaryCdsc.find((id) => items[id] === 'Exif' && loc[id])
         ?? Object.keys(items).find((id) => items[id] === 'Exif' && loc[id])
         ?? Object.keys(items).find((id) => items[id] === 'Exif');
-      const idat = get('idat');
-      const entry = exifId != null ? loc[exifId] : null;
-      const m = entry && entry.dref === 0 ? entry.method : -1;
-      if (entry && (m === 0 || (m === 1 && idat))) {
-        const baseOff = m === 1 ? idat.body : 0;
-        const maxEnd = m === 1 ? idat.end : buf.length;
-        const parts = [];
-        let totalLen = 0;
-        let valid = true;
-        for (const [o, l] of entry.ext) {
-          const s = baseOff + o;
-          if (o < 0 || l <= 0 || s < baseOff || s > maxEnd || l > maxEnd - s) continue;
-          if (totalLen + l > MAX_EXIF_BYTES) { valid = false; break; }
-          totalLen += l;
-          parts.push(buf.subarray(s, s + l));
-        }
-        if (valid && parts.length) {
-          const data = Buffer.concat(parts, totalLen);
-          if (data.length >= 4) {
-            const skip = data.readUInt32BE(0);
-            if (skip <= data.length - 4) {
-              const tiff = data.subarray(4 + skip);
-              if (tiff.length > 8) {
-                const ord = tiff.toString('latin1', 0, 2);
-                const magic = ord === 'II' ? tiff.readUInt16LE(2) : ord === 'MM' ? tiff.readUInt16BE(2) : 0;
-                if (magic === 42) res.exif = Buffer.from(tiff);
-              }
-            }
-          }
-        }
+      const data = itemData(exifId, MAX_EXIF_BYTES);
+      const skip = data && data.length >= 4 ? data.readUInt32BE(0) : Infinity;
+      const tiff = data && skip <= data.length - 4 ? data.subarray(4 + skip) : null;
+      if (tiff && tiff.length > 8) {
+        const ord = tiff.toString('latin1', 0, 2);
+        const magic = ord === 'II' ? tiff.readUInt16LE(2) : ord === 'MM' ? tiff.readUInt16BE(2) : 0;
+        if (magic === 42) res.exif = Buffer.from(tiff);
       }
     } catch { /* EXIF is best-effort; still extract ICC */ }
 
@@ -258,9 +255,22 @@ function heifMetadata(buf) {
         const ct = buf.toString('latin1', pbox.body, pbox.body + 4);
         if (ct === 'prof' || ct === 'rICC') { res.icc = Buffer.from(buf.subarray(pbox.body + 4, pbox.end)); break; }
       }
+      // Colours given as numbers instead of a profile: anything but ordinary (BT.709 / sRGB) colours
+      // cannot be handed to a JPEG without one.
+      const nclx = first.find((b) => b.type === 'colr' && b.end - b.body >= 10 && buf.toString('latin1', b.body, b.body + 4) === 'nclx');
+      if (nclx && !res.icc) {
+        const p = buf.readUInt16BE(nclx.body + 4), t = buf.readUInt16BE(nclx.body + 6);
+        res.wideColour = ![0, 1, 2, 5, 6, 7].includes(p) || ![0, 1, 2, 4, 5, 6, 7, 13, 14, 15].includes(t);
+      }
     }
   } catch { /* metadata is best-effort */ }
   return res;
+}
+
+/** The same for an orientation stated in the XMP block. */
+function uprightXmp(xmp) {
+  if (!xmp) return null;
+  return Buffer.from(xmp.toString('latin1').replace(/(tiff:Orientation\s*=\s*["'])[1-8](["'])/g, '$11$2').replace(/(<tiff:Orientation>)[1-8](<\/tiff:Orientation>)/g, '$11$2'), 'latin1');
 }
 
 /** Force EXIF Orientation to 1 (libheif already applied irot/imir to the pixels). */
@@ -368,7 +378,7 @@ async function heicDecode(buf) {
   for (let i = 3; i < rgba.length; i += 4) if (rgba[i] !== 255) { hasAlpha = true; break; }
   const meta = heifMetadata(buf);
   const exifTiff = meta.exif ? resetOrientation(meta.exif) : null;
-  return { rgba: Buffer.from(rgba.buffer, rgba.byteOffset, rgba.length), width, height, hasAlpha, icc: meta.icc, exifTiff };
+  return { rgba: Buffer.from(rgba.buffer, rgba.byteOffset, rgba.length), width, height, hasAlpha, icc: meta.icc, exifTiff, xmp: uprightXmp(meta.xmp), pages: images.length };
 }
 
 /** Decoded pixels + metadata -> the work files the encoders read (PNG, and a PPM for MozJPEG). */
@@ -387,14 +397,6 @@ function rasterToInput({ rgba, width, height, hasAlpha, icc, exifTiff, xmp, need
   return { png, ppm: ppmFile, width, height, hasAlpha, icc, exifSeg, exifTiff, xmp: xmp || null };
 }
 
-/** RGBA pixels of one TIFF page (an index into the pages UTIF finds). */
-function tiffPixels(head, page) {
-  const UTIF = require('utif2');
-  const ifds = UTIF.decode(head), ifd = ifds[page];
-  UTIF.decodeImage(head, ifd, ifds);
-  return UTIF.toRGBA8(ifd);
-}
-
 async function heicToPng(buf) {
   return rasterToInput(await heicDecode(buf));
 }
@@ -411,4 +413,4 @@ function encodePNGraw(width, height, c, data, icc, level = 1, meta = null) {
   parts.push(...chunk('IDAT', zlib.deflateSync(raw, { level })), ...chunk('IEND', Buffer.alloc(0)));
   return Buffer.concat(parts);
 }
-module.exports = { crc32js, heicToPng, heicDecode, tiffPixels, rasterToInput, heifMetadata, resetOrientation, encodePNG, encodePNGraw, exifSegment };
+module.exports = { crc32js, heicToPng, heicDecode, rasterToInput, heifMetadata, resetOrientation, encodePNG, encodePNGraw, exifSegment };

@@ -6,8 +6,9 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const { run, slotted, memGuard, isStopping } = require('./runtime');
-const { segIs, jpegSegments, jpegEnd, orientPixels, ISO_GAINMAP } = require('./media');
+const { segIs, jpegSegments, jpegEnd, orientPixels, isOther, ISO_GAINMAP } = require('./media');
 const heic = require('../heic');
+const { tiffProblem } = require('../tiff');
 
 const WEBP_EXT = new Set(['.webp']);
 const TIFF_EXT = new Set(['.tif', '.tiff']);
@@ -293,6 +294,9 @@ function exifSetDimsTiff(tiffIn, w, h) {
 }
 
 const isExif = (s) => segIs(s, 0xe1, 'Exif\0');
+const isExtXmp = (s) => segIs(s, 0xe1, 'http://ns.adobe.com/xmp/extension/\0');
+// ':GPS' and not just 'GPS': the text of an embedded depth map contains those letters by chance
+const PLACE_RE = /:GPS[A-Z]|photoshop:(City|State|Country)|Iptc4xmp(Core|Ext):(Location|CountryCode)/;
 const isXmp = (s) => segIs(s, 0xe1, 'http://ns.adobe.com/xap/1.0/\0');
 const isIcc = (s) => segIs(s, 0xe2, 'ICC_PROFILE');
 const XMP_SIG = 'http://ns.adobe.com/xap/1.0/\0';
@@ -332,9 +336,26 @@ function applyMetaPolicy(segsIn, policy) {
       }
       return s;
     });
-    return { segs: out, changed };
+    // Extended XMP (more than 64 KB, split over several blocks) carries a checksum of its content, so it
+    // cannot be edited in place: when it holds a location the whole extension goes.
+    if (PLACE_RE.test(out.filter(isExtXmp).map((s) => s.buf.toString('latin1', 79)).join(''))) return { segs: out.filter((s) => !isExtXmp(s)), changed: true };
+    // maker blocks that cannot be read here (thermal data and the like) go with a location, comments stay
+    return { segs: changed ? out.filter((s) => s.marker === 0xfe || !isOther(s)) : out, changed };
   }
   return { segs, changed: false };
+}
+/** The pictures stored behind the main one (HDR layer, previews) have their own metadata, which can
+ *  hold the location too. Returns { mpf, changed }. */
+function stripMpfPlaces(mpf) {
+  if (!mpf || mpf.invalid) return { mpf, changed: false };
+  let changed = false;
+  const secondaries = mpf.secondaries.map((b) => {
+    const j = jpegSegments(b); if (!j) return b;
+    const r = applyMetaPolicy(j.segs, 'no-location'); if (!r.changed) return b;
+    changed = true;
+    return Buffer.concat([Buffer.from([0xff, 0xd8]), ...r.segs.map((s) => s.buf), j.rest]);
+  });
+  return changed ? { mpf: { ...mpf, secondaries }, changed } : { mpf, changed };
 }
 function exifSetDims(segs, w, h) {
   return (segs || []).map((s) => (isExif(s) ? (exifSegOf(exifSetDimsTiff(s.buf.subarray(10), w, h)) || s) : s));
@@ -399,7 +420,7 @@ function exifOrientation(tiff) {
 function orientRgba(r, o) {
   if (!(o > 1 && o <= 8)) return r;
   const up = orientPixels({ w: r.width, h: r.height, c: 4, data: r.rgba }, o);
-  return { ...r, rgba: up.data, width: up.w, height: up.h };
+  return { ...r, rgba: up.rgba, width: up.w, height: up.h };
 }
 
 async function decodeWebp(head, tmp) {
@@ -488,6 +509,28 @@ function tiffDims(buf) {
   } catch { return null; }
 }
 
+/** Captions and keywords (IPTC) of a TIFF, as the Photoshop block a JPEG stores them in. UTIF does not
+ *  return this tag reliably, so it is read here. */
+function tiffIptc(buf) {
+  try {
+    const io = tiffIO(buf, 0), ifd = io.r32(4), n = io.r16(ifd);
+    for (let k = 0; k < n; k++) {
+      const e = ifd + 2 + k * 12; if (io.r16(e) !== 33723) continue;
+      const len = io.r32(e + 4) * (TYPE_SIZE[io.r16(e + 2)] || 1), at = io.r32(e + 8);
+      if (len < 5 || at + len > buf.length) return null;
+      let d = Buffer.from(buf.subarray(at, at + len));
+      if (d[0] !== 0x1c && d[3] === 0x1c) d.swap32(); // some programs store it as swapped 32-bit words
+      if (d[0] !== 0x1c) return null;
+      const h = Buffer.from('Photoshop 3.0\0' + '8BIM\x04\x04\0\0\0\0\0\0', 'latin1'); h.writeUInt32BE(d.length, h.length - 4);
+      const body = Buffer.concat([h, d, Buffer.alloc(d.length & 1)]);
+      if (body.length + 2 > 0xffff) return null;
+      const s = Buffer.from([0xff, 0xed, 0, 0]); s.writeUInt16BE(body.length + 2, 2);
+      return { marker: 0xed, buf: Buffer.concat([s, body]) };
+    }
+  } catch {}
+  return null;
+}
+
 async function decodeTiff(head) {
   let UTIF;
   try { UTIF = require('utif2'); } catch { throw new Error('TIFF support is not installed'); }
@@ -497,9 +540,9 @@ async function decodeTiff(head) {
   const pages = (ifds || []).filter((d) => d && d.t256 && d.t257);
   if (!pages.length) throw new Error('TIFF holds no picture - original left untouched');
   const ifd = pages.reduce((a, d) => (d.t256[0] * d.t257[0] > a.t256[0] * a.t257[0] ? d : a));
-  const photometric = ifd.t262 ? ifd.t262[0] : 1, bits = ifd.t258 ? ifd.t258[0] : 1, fmt = ifd.t339 ? ifd.t339[0] : 1;
-  if (![0, 1, 2, 3].includes(photometric)) throw new Error('TIFF colour mode not supported (CMYK, Lab or YCbCr) - original left untouched');
-  if (fmt === 3 || bits > 16) throw new Error('TIFF with floating-point or 32-bit samples is not supported - original left untouched');
+  const photometric = ifd.t262 ? ifd.t262[0] : 1, bits = ifd.t258 ? ifd.t258[0] : 1;
+  const why = tiffProblem(ifd);
+  if (why) throw new Error(why + ' - original left untouched');
   const width = ifd.t256[0], height = ifd.t257[0];
   if (!(width > 0 && height > 0) || width * height > 400e6) throw new Error('TIFF: invalid or unsupported image dimensions');
   // decoded samples of this page (up to 16 bits, up to 4 channels) plus the RGBA working copies
@@ -511,14 +554,14 @@ async function decodeTiff(head) {
     throw new Error('TIFF is cut off or damaged - original left untouched');
   }
   let rgba;
-  try { rgba = await require('./offload').tiffPixels(head, ifds.indexOf(ifd)); } catch (e) { if (isStopping()) throw e; throw new Error('TIFF compression not supported or data damaged - original left untouched'); }
+  try { rgba = await require('./offload').tiffPixels(head, ifds.indexOf(ifd)); } catch (e) { if (isStopping() || /original left untouched/.test(e.message)) throw e; throw new Error('TIFF compression not supported or data damaged - original left untouched'); }
   if (!rgba || rgba.length < width * height * 4) throw new Error('TIFF could not be decoded - original left untouched');
   const data = Buffer.from(rgba.buffer, rgba.byteOffset, width * height * 4);
   let hasAlpha = false;
   for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) { hasAlpha = true; break; }
   const bytes = (v) => (v && v.length ? Buffer.from(v) : null);
   const first = ifds[0] || ifd;
-  let out = { rgba: data, width, height, hasAlpha, icc: bytes(ifd.t34675 || first.t34675), exifTiff: tiffToExif(head), xmp: bytes(ifd.t700 || first.t700), pages: pages.length };
+  let out = { rgba: data, width, height, hasAlpha, icc: bytes(ifd.t34675 || first.t34675), exifTiff: tiffToExif(head), xmp: bytes(ifd.t700 || first.t700), iptc: tiffIptc(head), pages: pages.filter((d) => !(d.t254 && d.t254[0] & 1)).length };
   const o = ifd.t274 ? ifd.t274[0] : 1;
   if (o > 1 && o <= 8) out = orientRgba(out, o);
   return out;
@@ -534,6 +577,6 @@ function foreignDims(head) {
 module.exports = {
   WEBP_EXT, TIFF_EXT,
   resizeSpec, resizeTarget, resampleSync, resample,
-  metaPolicy, applyMetaPolicy, stripGpsTiff, stripGpsXmp, stripIptcPlaces, scrubMakerPlaces, minimalExifTiff, exifSetDims, exifSetDimsTiff, exifSegOf, xmpSegOf, rewriteJpegMeta,
+  metaPolicy, applyMetaPolicy, stripMpfPlaces, stripGpsTiff, stripGpsXmp, stripIptcPlaces, scrubMakerPlaces, minimalExifTiff, exifSetDims, exifSetDimsTiff, exifSegOf, xmpSegOf, rewriteJpegMeta,
   riffChunks, webpDims, decodeWebp, tiffToExif, tiffDims, decodeTiff, foreignDims, exifOrientation,
 };

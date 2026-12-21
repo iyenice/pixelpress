@@ -4,8 +4,10 @@
 // there are, and held up the window. Here it runs in worker threads, one per CPU slot in use.
 const path = require('path');
 const heic = require('../heic');
+const tiff = require('../tiff');
 const { slotted, isStopping, onStop, stoppedError } = require('./runtime');
 
+const MAX_MS = 10 * 60 * 1000; // same limit as for the encoders: a decoder that hangs must not hold a batch forever
 const IDLE_MS = 4000; // an unused worker (and its decoder memory) goes away after this time
 const idle = [];
 const busy = new Set();
@@ -48,10 +50,11 @@ function inWorker(op, arg, transfer) {
   return new Promise((res, rej) => {
     const slot = idle.pop() || spawnWorker();
     clearTimeout(slot.timer);
-    slot.job = { res, rej };
+    const limit = setTimeout(() => slot.w.terminate(), MAX_MS); if (limit.unref) limit.unref();
+    slot.job = { res: (v) => { clearTimeout(limit); res(v); }, rej: (e) => { clearTimeout(limit); rej(e); } };
     busy.add(slot);
     slot.w.ref();
-    try { slot.w.postMessage({ op, arg }, transfer); } catch (e) { slot.job = null; busy.delete(slot); slot.w.terminate(); rej(e); }
+    try { slot.w.postMessage({ op, arg }, transfer); } catch (e) { clearTimeout(limit); slot.job = null; busy.delete(slot); slot.w.terminate(); rej(e); }
   });
 }
 
@@ -77,7 +80,7 @@ async function offload(op, arg, here, transfer = []) {
 }
 
 const heicDecode = (head) => offload('heicDecode', { head }, () => heic.heicDecode(head));
-const tiffPixels = (head, page) => offload('tiffPixels', { head, page }, () => ({ rgba: heic.tiffPixels(head, page) })).then((r) => r.rgba);
+const tiffPixels = (head, page) => offload('tiffPixels', { head, page }, () => ({ rgba: tiff.tiffPixels(head, page) })).then((r) => r.rgba);
 /** `r` is used up: once workers are known to run, its pixels move to the worker instead of being copied. */
 const rasterToInput = (r) => {
   const b = r.rgba, own = proven && b.byteOffset === 0 && b.byteLength === b.buffer.byteLength && b.byteLength > 65536;

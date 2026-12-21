@@ -78,7 +78,7 @@ function parent() {
     const orig = {}; for (const f of SRC) { fs.copyFileSync(path.join(C, f), path.join(T, 'in', f)); orig[f] = sha(path.join(T, 'in', f)); }
     const r1 = run(T, { CR_CRASH: s.crash, CR_AT: String(s.at), CR_MODE: s.mode, ...(s.env || {}) });
     if (s.noKill) ck(`[${s.name}] the batch finished and kept its journal`, r1.status === 0 && fs.existsSync(path.join(T, 'j.log')), `status=${r1.status} ${String(r1.stderr).slice(-200)}`);
-    else ck(`[${s.name}] the app was killed`, r1.signal === 'SIGKILL', `signal=${r1.signal} ${String(r1.stderr).slice(-200)}`);
+    else ck(`[${s.name}] the app was killed`, r1.signal === 'SIGKILL' || (process.platform === 'win32' && r1.status !== 0) /* Windows reports a kill as an exit code */, `signal=${r1.signal} ${String(r1.stderr).slice(-200)}`);
     let copies = allCopies(T);
     ck(`[${s.name}] right after the crash every original still exists byte for byte`, Object.values(orig).every((h) => copies.has(h)));
     const r2 = run(T, { CR_CMD: 'recover' });
@@ -116,4 +116,10 @@ function parent() {
   process.exit(fail ? 1 : 0);
 }
 
-if (process.env.CR_CHILD) child(); else parent();
+if (process.env.CR_CHILD) child();
+else {
+  const missing = SRC.filter((f) => !fs.existsSync(path.join(C, f)));
+  const noTools = !process.env.PIXELPRESS_BINMAP && !fs.existsSync(path.join(__dirname, '..', 'bin', 'cjpegli.exe'));
+  if (missing.length || noTools) { console.log(`SKIP crash recovery: ${missing.length ? 'sample photos not in this checkout (' + missing.join(', ') + ')' : 'encoders not available'}`); process.exit(0); }
+  parent();
+}

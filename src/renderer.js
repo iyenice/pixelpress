@@ -619,7 +619,7 @@ function batchStats(idxs) {
   const errors = idxs.filter((i) => files[i] && files[i].status === 'error').length;
   return { count: done.length, errors, before, after,
     avgScore: scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null,
-    best: pcts.length ? Math.max(...pcts) : null, worst: pcts.length ? Math.min(...pcts) : null, wins };
+    best: pcts.length ? pcts.reduce((a, b) => Math.max(a, b)) : null, worst: pcts.length ? pcts.reduce((a, b) => Math.min(a, b)) : null, wins };
 }
 const pct = (b, a) => (b ? Math.round((1 - a / b) * 1000) / 10 : 0);
 const fmtTime = (ms) => { const s = Math.max(0, Math.round((Number(ms) || 0) / 1000)); return s < 60 ? s + ' s' : `${Math.floor(s / 60)} min ${s % 60} s`; };
@@ -795,7 +795,7 @@ function applyProgress(d) {
   f.status = d.status;
   if (d.status === 'working') { f.stage = d.stage || ''; }
   else if (d.status === 'queued') { f.stage = ''; f.result = null; }
-  else { f.stage = ''; f.result = d; }
+  else { f.stage = ''; f.result = d; if (Number.isFinite(d.srcSize)) f.size = d.srcSize; }
   renderRow(i);
 }
 API.onProgress(applyProgress);

@@ -11,6 +11,7 @@ const {
   memAcquire,
   memRelease,
   mkWorkDir,
+  RM_DIR,
   logLine,
   isStopping,
   stoppedError,
@@ -22,12 +23,14 @@ const {
 const {
   sniff,
   metaSegmentsFromJpeg,
+  otherSegments,
   extractMpf,
   jpegTrailer,
   jpegOrientation,
   jpegCheckResult,
   optimizedBy,
   imageDims,
+  readHead,
   memEstimate,
   jpegQuality,
 } = require('./media');
@@ -59,16 +62,16 @@ const {
 } = require('./safety');
 
 const sniffExt = (e) => /^\.(jpe?g|jfif)$/i.test(e || '');
-const { metaPolicy, applyMetaPolicy, resizeTarget, foreignDims } = require('./inputs');
+const { metaPolicy, applyMetaPolicy, stripMpfPlaces, resizeSpec, resizeTarget, foreignDims } = require('./inputs');
 const NO_STRIP = 'The metadata could not be removed from this file without re-compressing it - skipped, original untouched';
 /** Would the metadata policy change this JPEG? (Used when the file is otherwise kept as it is.) */
 async function jpegNeedsStrip(src, pol) {
   if (pol === 'all') return false;
   const buf = await readSource(src);
   if (sniff(buf) !== 'jpeg') return false;
-  if (applyMetaPolicy(metaSegmentsFromJpeg(buf) || [], pol).changed) return true;
-  if (pol !== 'none') return false;
+  if (applyMetaPolicy([...(metaSegmentsFromJpeg(buf) || []), ...otherSegments(buf)], pol).changed) return true;
   const mpf = extractMpf(buf);
+  if (pol !== 'none') return stripMpfPlaces(mpf).changed;
   return !!((mpf && !mpf.invalid) || jpegTrailer(buf, mpf));
 }
 
@@ -78,22 +81,22 @@ const staysInPlace = (opts) => opts.outputMode === 'overwrite' || opts.copyKept 
 
 async function compressOne(file, opts, outRoot, onStage) {
   return serializeSrc(file.path, async () => {
-    let head = null;
-    try {
-      const fd = await fsp.open(file.path, 'r');
-      try { const buf = Buffer.alloc(256 * 1024); const { bytesRead } = await fd.read(buf, 0, buf.length, 0); head = buf.subarray(0, bytesRead); }
-      finally { await fd.close(); }
-    } catch {}
+    const head = await readHead(file.path);
     const need = memEstimate(head && (imageDims(head) || foreignDims(head)), opts.speed);
     onStage('Waiting for memory');
     const got = await memAcquire(need);
     if (isStopping()) { memRelease(got); throw stoppedError(); }
     onStage('Reading file'); // the memory wait is over: never leave that label on a photo that is being worked on
-    try { return await keepSource(file.path, () => compressOneInner(file, opts, outRoot, onStage, head)); } finally { memRelease(got); }
+    try { return await keepSource(file.path, () => compressOneInner(file, opts, outRoot, onStage)); } finally { memRelease(got); }
   });
 }
 
-async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
+async function compressOneInner(listed, opts, outRootIn, onStage) {
+  // The file as it is now (it may have changed since it was added to the list). Nothing is put in its
+  // place later unless it is still this very file: see placeOutput.
+  let srcStat;
+  try { srcStat = await fsp.stat(listed.path); } catch (e) { return { ok: false, error: friendlyError(e) }; }
+  const file = listed; file.size = srcStat.size; // reports and savings use the real size too
   const outRoot = outDirFor(outRootIn, file, opts);
   const src = file.path;
   let tmp = null;
@@ -111,9 +114,8 @@ async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
         if (ll.stripped) { const t = pol === 'none' ? 'Metadata removed (colour profile kept)' : 'Location data removed'; if (!note.includes(t)) note = [...note, t]; }
         const f = path.join(tmp, ll.file);
         await verifyOutput(f, ll.dims);
-        const st = await fsp.stat(src);
         const dest = await destinationFor(src, jext, opts, outRoot);
-        const placed = await placeOutput(f, dest, src, opts, st);
+        const placed = await placeOutput(f, dest, src, opts, srcStat);
         const errs = [...note.filter((n) => !/original kept/.test(n)), 'Repacked without any pixel change (lossless)'];
         if (placed.backup) errs.push(`No Recycle Bin on this drive - original kept in "${BACKUP_DIR}"`);
         journalLog({ ev: 'done', src });
@@ -127,7 +129,7 @@ async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
   };
   try {
     if (!opts.reoptimize) {
-      const hb = head || (await readSource(src)).subarray(0, 256 * 1024);
+      const hb = await readSource(src); // all of it: metadata can push the marks looked for here far back
       if (sniff(hb) === 'jpeg') {
         const rawExt = path.extname(src), lowExt = rawExt.toLowerCase();
         const jExt = /^\.(jpe?g|jfif)$/.test(lowExt) ? (lowExt === '.jfif' ? '.jpg' : rawExt) : '.jpg';
@@ -159,7 +161,12 @@ async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
     }
     let b;
     try { b = await buildCandidates(file, opts, onStage); }
-    catch (e) { if (e.keepLossless) return await keepOrRepack([e.message]); throw e; }
+    catch (e) {
+      if (!e.keepLossless) throw e;
+      // Kept as it is - unless a change was asked for that only a new file could carry.
+      if (e.notJpeg && (metaPolicy(opts) !== 'all' || resizeSpec(opts.resize))) throw new Error(e.message + ' - original left untouched');
+      return await keepOrRepack([e.message]);
+    }
     tmp = b.tmp;
     // Stop cuts encoders and checks short: what is left is not a fair result, so nothing is written.
     if (isStopping()) throw stoppedError();
@@ -186,10 +193,12 @@ async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
     }
     if (!winner) {
       if (!failures.length || failures.every((x) => /skipped/.test(x))) {
+        // "Lossless only" and a JPEG: the lossless repack is exactly what was asked for.
+        if (opts.mode === 'lossless' && jpegSource) return await keepOrRepack(['Lossless only: no smaller file with the same pixels - original kept'], {}, summary, ext.toLowerCase() === '.jfif' ? '.jpg' : ext);
         // Nothing applicable (e.g. transparent HEIC with JPEG-only output): keep the original untouched.
         if (b.ctx.resized) return { ok: false, error: 'Not resized: no enabled format can store this picture (transparency) - original left untouched', candidates: summary };
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
-        const note = ['No enabled format supports this image (transparency) - original kept'];
+        const note = [opts.mode === 'lossless' ? 'Lossless only: this kind of file cannot be made smaller without loss - original kept' : 'No enabled format supports this image (transparency) - original kept'];
         if (staysInPlace(opts)) return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
         const dest = await copyKeptOriginal(src, ext, opts, outRoot);
         return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
@@ -219,7 +228,6 @@ async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
       errors.push(newSize < file.size ? `Saving under ${Math.round(minSave * 100)}% - original kept` : 'Already as small as it can get at this quality - original kept');
       keptOriginal = true; finalTmp = src; outExt = ext.toLowerCase() === '.jfif' ? '.jpg' : ext; newSize = file.size;
     }
-    const srcStat = await fsp.stat(src);
     if (keptOriginal && !b.ctx.isHeic && /\.(jpe?g|jfif)$/i.test(ext)) return await keepOrRepack(errors, {}, summary, outExt);
     if (keptOriginal && staysInPlace(opts)) {
       return { ok: true, dest: src, newSize, keptOriginal, winner: null, candidates: summary, errors };
@@ -240,7 +248,7 @@ async function compressOneInner(file, opts, outRootIn, onStage, head = null) {
   } catch (e) {
     return { ok: false, error: friendlyError(e) };
   } finally {
-    if (tmp) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    if (tmp) await fsp.rm(tmp, RM_DIR).catch(() => {});
   }
 }
 
@@ -282,7 +290,7 @@ async function runBatchNow(files, opts, outRoot, send) {
         .catch((e) => ({ ok: false, error: friendlyError(e) })); // one file's surprise never stops the batch
       if (cancelFlag && !r.ok) { results[idx] = { idx, status: 'queued' }; send(results[idx]); continue; } // stopped by Cancel, nothing was changed
       if (!r.ok) logLine(`${files[idx].path}: ${r.error}`);
-      results[idx] = { idx, status: r.ok ? 'done' : 'error', ...r };
+      results[idx] = { idx, status: r.ok ? 'done' : 'error', srcSize: files[idx].size, ...r };
       send(results[idx]);
     }
   }
@@ -303,6 +311,8 @@ async function runBatchNow(files, opts, outRoot, send) {
 }
 
 module.exports = {
+  batchActive: () => batchRunning,
+  batchDone: () => batchChain,
   compressOne,
   runBatch,
   cancelBatch,

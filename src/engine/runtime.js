@@ -168,6 +168,9 @@ function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
 }
 
+// Windows keeps a folder busy for a moment after an encoder that ran in it has ended (or while a virus
+// scanner reads it): try again instead of leaving the work folder behind.
+const RM_DIR = { recursive: true, force: true, maxRetries: 8, retryDelay: 60 };
 const mkWorkDir = () => fsp.mkdtemp(path.join(os.tmpdir(), `pixelpress-${process.pid}-`));
 
 function logLine(t) {
@@ -267,6 +270,7 @@ module.exports = {
   memRelease,
   isPidAlive,
   mkWorkDir,
+  RM_DIR,
   logLine,
   cleanStaleTemp,
   readSource,

@@ -35,6 +35,14 @@ function createWindow() {
     backgroundColor: '#0f1115', title: 'PixelPress', autoHideMenuBar: true, icon: path.join(__dirname, 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
+  // Closing the window in the middle of a batch: stop first, let photos that are being written finish.
+  let closing = false;
+  win.on('close', (e) => {
+    if (closing || !pipeline.batchActive()) return;
+    e.preventDefault(); closing = true;
+    pipeline.cancelBatch();
+    pipeline.batchDone().finally(() => { if (!win.isDestroyed()) win.close(); });
+  });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.loadFile(path.join(__dirname, 'index.html'));
@@ -80,7 +88,7 @@ let sessionSeq = 0;
 
 async function dropSession(id) {
   const s = sessions.get(id);
-  if (s) { sessions.delete(id); await fsp.rm(s.tmp, { recursive: true, force: true }).catch(() => {}); }
+  if (s) { sessions.delete(id); await fsp.rm(s.tmp, runtime.RM_DIR).catch(() => {}); }
 }
 
 app.on('will-quit', () => { runtime.killChildren(); for (const s of sessions.values()) { try { fs.rmSync(s.tmp, { recursive: true, force: true }); } catch {} } });
@@ -157,16 +165,11 @@ ipcMain.handle('about-open', async (_e, what) => {
 ipcMain.handle('analyze', async (e, { file, opts, prevId }) => {
   if (prevId != null) await dropSession(prevId);
   const id = ++sessionSeq;
-  let head = null;
-  try {
-    const fd = await fsp.open(file.path, 'r');
-    try { const buf = Buffer.alloc(256 * 1024); const { bytesRead } = await fd.read(buf, 0, buf.length, 0); head = buf.subarray(0, bytesRead); }
-    finally { await fd.close(); }
-  } catch {}
+  const head = await media.readHead(file.path), stat = await fsp.stat(file.path).catch(() => null);
   const got = await runtime.memAcquire(media.memEstimate(head && (media.imageDims(head) || require('./engine/inputs').foreignDims(head)), opts.speed));
   try {
     const b = await codecs.buildCandidates(file, opts, (stage) => { if (!e.sender.isDestroyed()) e.sender.send('analyze-progress', { id, stage }); });
-    const s = { tmp: b.tmp, src: file.path, size: file.size, ext: b.ext, candidates: b.candidates, dims: b.ctx.dims, ctx: b.ctx };
+    const s = { tmp: b.tmp, src: file.path, size: file.size, ext: b.ext, candidates: b.candidates, dims: b.ctx.dims, ctx: b.ctx, stat };
     sessions.set(id, s);
     const cands = [];
     // every result is shown for comparison; one that misses the selected quality cannot be saved
@@ -203,7 +206,7 @@ ipcMain.handle('save-candidate', async (_e, { id, key, mode, opts, outRoot }) =>
   try {
     const f = path.join(s.tmp, c.file);
     await safety.verifyOutput(f, c.ext === '.jpg' ? s.dims : null);
-    const st = await fsp.stat(s.src);
+    const st = s.stat || await fsp.stat(s.src); // the file that was analyzed: a newer version is not replaced
     await safety.placeOutput(f, dest, s.src, mode === 'saveas' ? { ...opts, outputMode: 'saveas' } : opts, st, { standalone: true, releaseReserved: reservedByMe });
   } catch (e) { if (reservedByMe) safety.releaseReservedPath(dest); return { ok: false, error: runtime.friendlyError(e) }; }
   return { ok: true, dest };
@@ -216,4 +219,4 @@ ipcMain.handle('compress', (e, { files, opts, outRoot, bid }) => pipeline.runBat
 ipcMain.handle('undo-info', () => safety.undoInfo());
 ipcMain.handle('undo-last', () => safety.undoLastBatch());
 
-if (process.env.PIXELPRESS_TEST) module.exports = { APP_VERSION: runtime.APP_VERSION, jpegliProgLevel: codecs.jpegliProgLevel, applyDates: safety.applyDates, msToFiletime: safety.msToFiletime, sniff: media.sniff, jpegSegments: media.jpegSegments, jpegComponents: media.jpegComponents, jpegNeedsDecode: media.jpegNeedsDecode, jpegEnd: media.jpegEnd, jpegTrailer: media.jpegTrailer, jpegCheckResult: media.jpegCheckResult, parseCli: cli.parseCli, runCli: cli.runCli, runBatch: pipeline.runBatch, undoLastBatch: safety.undoLastBatch, undoInfo: safety.undoInfo, parseRecycleInfo: safety.parseRecycleInfo, recycleFind: safety.recycleFind, outDirFor: safety.outDirFor, looksLikeGraphic: media.looksLikeGraphic, exifMake: media.exifMake, exifUpright: media.exifUpright, fixContainerLengths: media.fixContainerLengths, extractApp14: media.extractApp14, spliceApp14: media.spliceApp14, cleanStaleTemp: runtime.cleanStaleTemp, losslessRepack: codecs.losslessRepack, jpegSampling: media.jpegSampling, jpegQuality: media.jpegQuality, journalRecover: safety.journalRecover, journalLog: safety.journalLog, journalStart: safety.journalStart, placeOutput: safety.placeOutput, verifyOutput: safety.verifyOutput, optimizedBy: media.optimizedBy, addComment: media.addComment, MEM: runtime.MEM, imageDims: media.imageDims, memEstimate: media.memEstimate, extractMpf: media.extractMpf, attachMpf: media.attachMpf, SLOTS: runtime.SLOTS, resetProfile: runtime.resetProfile, getProfile: runtime.getProfile, compressOne: pipeline.compressOne, buildCandidates: codecs.buildCandidates, transplantJpegMetadata: media.transplantJpegMetadata, metaSegmentsFromJpeg: media.metaSegmentsFromJpeg, searchEncoder: codecs.searchEncoder, jpegOrientation: media.jpegOrientation, pngHasAlpha: media.pngHasAlpha, pngHasIcc: media.pngHasIcc, pngMetaSegments: media.pngMetaSegments, expandPaths: safety.expandPaths };
+if (process.env.PIXELPRESS_TEST) module.exports = { APP_VERSION: runtime.APP_VERSION, jpegliProgLevel: codecs.jpegliProgLevel, applyDates: safety.applyDates, msToFiletime: safety.msToFiletime, sniff: media.sniff, jpegSegments: media.jpegSegments, jpegComponents: media.jpegComponents, jpegNeedsDecode: media.jpegNeedsDecode, jpegEnd: media.jpegEnd, jpegTrailer: media.jpegTrailer, jpegCheckResult: media.jpegCheckResult, parseCli: cli.parseCli, runCli: cli.runCli, runBatch: pipeline.runBatch, cancelBatch: pipeline.cancelBatch, undoLastBatch: safety.undoLastBatch, undoInfo: safety.undoInfo, parseRecycleInfo: safety.parseRecycleInfo, recycleFind: safety.recycleFind, outDirFor: safety.outDirFor, looksLikeGraphic: media.looksLikeGraphic, exifMake: media.exifMake, exifUpright: media.exifUpright, fixContainerLengths: media.fixContainerLengths, extractApp14: media.extractApp14, spliceApp14: media.spliceApp14, cleanStaleTemp: runtime.cleanStaleTemp, losslessRepack: codecs.losslessRepack, jpegSampling: media.jpegSampling, jpegQuality: media.jpegQuality, journalRecover: safety.journalRecover, journalLog: safety.journalLog, journalStart: safety.journalStart, placeOutput: safety.placeOutput, verifyOutput: safety.verifyOutput, optimizedBy: media.optimizedBy, addComment: media.addComment, MEM: runtime.MEM, imageDims: media.imageDims, memEstimate: media.memEstimate, extractMpf: media.extractMpf, attachMpf: media.attachMpf, SLOTS: runtime.SLOTS, resetProfile: runtime.resetProfile, getProfile: runtime.getProfile, compressOne: pipeline.compressOne, buildCandidates: codecs.buildCandidates, transplantJpegMetadata: media.transplantJpegMetadata, metaSegmentsFromJpeg: media.metaSegmentsFromJpeg, searchEncoder: codecs.searchEncoder, jpegOrientation: media.jpegOrientation, pngHasAlpha: media.pngHasAlpha, pngHasIcc: media.pngHasIcc, pngMetaSegments: media.pngMetaSegments, expandPaths: safety.expandPaths };

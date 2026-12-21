@@ -113,6 +113,7 @@ const BIN = process.env.PIXELPRESS_BINMAP ? JSON.parse(process.env.PIXELPRESS_BI
     check('repack that saves enough is still proven and returned', same && same.size === full.size && /djpeg/.test(JSON.stringify(R.getProfile())));
   }
 
+  if (!BIN) console.log('SKIP whole-batch checks (Stop, kept photos, power cut, repack): encoders not available (set PIXELPRESS_BINMAP)');
   // ---- Undo of a large batch reads the Recycle Bin once
   const bin = path.join(T, 'bin', 'S-1'), photos = path.join(T, 'photos'); fs.mkdirSync(bin, { recursive: true }); fs.mkdirSync(photos);
   const when = Date.now(), entries = [], N = 1500;
@@ -127,9 +128,10 @@ const BIN = process.env.PIXELPRESS_BINMAP ? JSON.parse(process.env.PIXELPRESS_BI
   fs.writeFileSync(path.join(bin, '$Iold.JPG'), info(s0, entries[0].srcSize, when - 3600e3)); fs.writeFileSync(path.join(bin, '$Rold.JPG'), 'older one!');
   fs.writeFileSync(path.join(bin, '$Ibad.JPG'), info(s0, 3, when + 5000)); fs.writeFileSync(path.join(bin, '$Rbad.JPG'), 'bad');
   S.saveUndo({ when, mode: 'overwrite', entries });
-  const t1 = Date.now(), u = await m.undoLastBatch(), ms1 = Date.now() - t1;
+  const rf0 = fs.promises.readFile; let recReads = 0; fs.promises.readFile = (p, ...x) => { if (/[\\/]\$I[^\\/]*$/.test(String(p))) recReads++; return rf0.call(fs.promises, p, ...x); };
+  const t1 = Date.now(), u = await m.undoLastBatch(), ms1 = Date.now() - t1; fs.promises.readFile = rf0;
   check(`Undo of ${N} replaced photos restores each original`, u.restored === N && !u.failed.length && entries.every((e, i) => fs.readFileSync(e.src, 'utf8') === 'original ' + i));
-  check('Undo of a large batch is quick', ms1 < 6000, `${ms1} ms`);
+  check('Undo reads each Recycle Bin record once, not once per photo', recReads === N + 2, `${recReads} reads, ${ms1} ms`);
   check('other Recycle Bin items are left alone', fs.readdirSync(bin).sort().join() === '$Ibad.JPG,$Iold.JPG,$Rbad.JPG,$Rold.JPG');
 
   // ---- folder listing keeps its order

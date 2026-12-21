@@ -15,7 +15,8 @@ const {
   pathKey,
   sha256File,
 } = require('./runtime');
-const { INPUT_EXT, imageDims } = require('./media');
+const { INPUT_EXT, imageDims, readHead } = require('./media');
+const zlib = require('zlib');
 
 // ---------------------------------------------------------------- file discovery & destinations
 const BACKUP_DIR = 'PixelPress originals';
@@ -96,19 +97,39 @@ function outDirFor(outRoot, file, opts) {
 }
 
 // ---------------------------------------------------------------- output verification
+const OTHER_DECODER = { '.webp': (f) => ['dwebp', ['-quiet', '-pam', f, '-o', NULDEV]], '.avif': (f) => ['avifdec', ['--info', f]], '.jxl': (f) => ['djxl', [f, '--disable_output', '--quiet']] };
+/** The same promise for the other formats: decoded by their own decoder; PNG by its checksums and data. */
+async function verifyOther(file) {
+  const ext = path.extname(file).toLowerCase(), fail = (t) => { throw new Error('output check failed: ' + t); };
+  if (ext === '.png') {
+    const b = await fsp.readFile(file), data = []; let i = 8, end = false;
+    if (b.length < 45 || b.readUInt32BE(0) !== 0x89504e47) fail('not a PNG');
+    while (i + 12 <= b.length && !end) {
+      const len = b.readUInt32BE(i); if (i + 12 + len > b.length) fail('incomplete PNG');
+      if (typeof zlib.crc32 === 'function' && zlib.crc32(b.subarray(i + 4, i + 8 + len)) !== b.readUInt32BE(i + 8 + len)) fail('damaged PNG');
+      const type = b.toString('latin1', i + 4, i + 8);
+      if (type === 'IDAT') data.push(b.subarray(i + 8, i + 8 + len)); else if (type === 'IEND') end = true;
+      i += 12 + len;
+    }
+    if (!end || !data.length) fail('incomplete PNG');
+    // decompress without keeping the pixels: proves that the data is whole
+    await new Promise((res, rej) => { const z = zlib.createInflate(); z.on('data', () => {}); z.on('end', res); z.on('error', () => rej(new Error('output check failed: damaged PNG'))); z.end(Buffer.concat(data)); });
+    return;
+  }
+  const d = OTHER_DECODER[ext]; if (!d) return;
+  const [tool, args] = d(path.basename(file));
+  const r = await slotted(1, () => run(tool, args, path.dirname(file)));
+  if (r.code !== 0) fail(tail(r));
+}
+
 /** The new file must decode completely before it may replace anything. */
 async function verifyOutput(file, expect) {
   const st = await fsp.stat(file);
   if (!st.size) throw new Error('output check failed: empty file');
   if (st.size < 2) throw new Error('output check failed: incomplete file');
-  if (!/\.jpe?g$/i.test(file)) return;
-  const n = Math.min(st.size, 256 * 1024);
-  const head = Buffer.alloc(n);
-  const fd = await fsp.open(file, 'r');
-  let bytesRead = 0;
-  try { ({ bytesRead } = await fd.read(head, 0, n, 0)); } finally { await fd.close(); }
-  const slice = head.subarray(0, bytesRead);
-  if (bytesRead < 2 || slice[0] !== 0xff || slice[1] !== 0xd8) throw new Error('output check failed: incomplete JPEG');
+  if (!/\.jpe?g$/i.test(file)) return verifyOther(file);
+  const slice = (await readHead(file)) || Buffer.alloc(0);
+  if (slice.length < 2 || slice[0] !== 0xff || slice[1] !== 0xd8) throw new Error('output check failed: incomplete JPEG');
   const d = imageDims(slice);
   if (expect && d && (d.w !== expect.w || d.h !== expect.h)) throw new Error(`output check failed: size ${d.w}x${d.h}, expected ${expect.w}x${expect.h}`);
   const dir = path.dirname(file);
@@ -298,6 +319,15 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
     const [a, b] = await Promise.all([sha256File(finalTmp), sha256File(part)]);
     if (a !== b) { await fsp.rm(part, { force: true }).catch(() => {}); throw new Error('copy to the destination was not identical - original untouched'); }
     if (!standalone) journalLog({ ev: 'part', src, dest, part, overwrite: opts.outputMode === 'overwrite', srcSize: srcStat && srcStat.size });
+    // Edited, rotated or synced while it was being processed? Then this result belongs to an older
+    // version of the photo and must not take the place of the new one.
+    if (srcStat && opts.outputMode === 'overwrite') {
+      const now = await fsp.stat(src).catch(() => null);
+      if (!now || now.size !== srcStat.size || now.mtimeMs !== srcStat.mtimeMs) {
+        await fsp.rm(part, { force: true }).catch(() => {});
+        throw new Error('The photo was changed by another program while it was being processed - left as it is; run it again');
+      }
+    }
     if (opts.outputMode === 'overwrite') {
       try { await shell.trashItem(src); } catch (e) {
         // No Recycle Bin here (network drive, NAS): keep the original in a folder next to it.
@@ -523,6 +553,7 @@ module.exports = {
   destinationFor,
   outDirFor,
   verifyOutput,
+  verifyOther,
   msToFiletime,
   initDateQueue,
   clearDateQueue,

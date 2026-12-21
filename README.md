@@ -7,11 +7,11 @@ A photo compressor for Windows. It makes JPEG, HEIC, WebP and TIFF photos from p
 ## What it does
 
 - **Compresses with Jpegli** (and optionally MozJPEG, WebP, AVIF, JPEG XL). The default "Instant" speed makes one Jpegli pass at a setting that aims for the quality target, without measuring the result. Fast, Balanced and Maximum check every photo with SSIMULACRA2 and Butteraugli and search for the smallest file that still passes.
-- **Keeps what belongs to the photo:** EXIF, XMP, IPTC, colour profile, HDR gain maps, data stored after the image (Samsung extras, Android motion-photo video), file dates including "Date created".
+- **Keeps what belongs to the photo:** EXIF, XMP, IPTC, comments, thermal data (FLIR), colour profile, HDR gain maps, data stored after the image (Samsung extras, Android motion-photo video), file dates including "Date created".
 - **Auto-rotate:** photos with a rotation tag are turned upright for real, gain map included.
 - **Never makes things worse:** a file is kept as it is when the saving is under 5 %, when it is already heavily compressed, or when it was already optimized. Where possible such files get a lossless repack (identical pixels). Kept photos are copied to the output folder so it holds the whole set; a setting (or `--skip-kept`) switches that off.
 - **Safe replacing:** in "Replace originals" mode the new file is written, verified and compared before the original goes to the Recycle Bin. "Undo last batch" puts everything back.
-- **Refuses damaged input:** truncated or corrupt JPEGs are left untouched with a clear message; CMYK print files are never converted.
+- **Refuses damaged input:** truncated or corrupt JPEGs are left untouched with a clear message; CMYK print files are never converted. A TIFF or HEIC that cannot be converted faithfully (unsupported compression, separate colour planes, HDR colours without a profile) is left alone; in "Replace originals" mode so is a file that holds several pictures.
 - **Resize and metadata control:** optional resize (long edge, width, height, percent, megapixels; never enlarges), and a choice to keep all metadata, remove only the location, or remove everything except the colour profile. Settings can be saved as named presets.
 - **Inputs:** JPEG, HEIC, PNG, WebP and TIFF.
 - **Portable:** settings, presets, log, undo record and work files stay in a `data` folder next to `PixelPress.exe`; nothing is written to AppData or the Windows temp folder.
@@ -26,7 +26,7 @@ These are measurements on specific photo sets, not general claims.
 - 331 iPhone and camera photos, Instant speed, 8-core laptop: 1124 MB → 614 MB (−45 %) at about 0.2–0.3 s per photo.
 - 430 files from 45 camera makers (incl. 98 deliberately malformed files): no wrong or damaged output, no changed original.
 - 1,512 full-resolution photos that a photo service had already re-compressed: 4.70 GB → 3.55 GB (−24 %), no errors.
-- Instant aims for the quality target but does not measure it: in tests about 1 photo in 5 landed a little below the target (lowest 70.4 for 80; on 1,512 already re-compressed photos the median was 81.5). Fast, Balanced and Maximum check every photo and never save a result below the target.
+- Instant aims for the quality target but does not measure it: in tests about 1 photo in 5 landed a little below the target (lowest 70.4 for 80; on 1,512 already re-compressed photos the median was 81.5). Fast, Balanced and Maximum check every photo and never save a result below the target (pictures narrower than 64 px are too small to measure and use the standard setting).
 
 Result files are in `tests/reference/`.
 
@@ -57,13 +57,14 @@ All build and packaging scripts default to repo-relative paths (staging under `o
 ## Tests
 
 ```
-npm test                         # standalone test suites (audit_fixes, engine_unit, heic_unit, renderer_contract, repo_config; no external binaries or corpus needed)
+npm test                         # standalone suites; without the encoders (CI) crash_recovery and the whole-batch parts of inputs, stop_offload and deep_audit are skipped and say so
 npm run lint:syntax              # syntax-check JS files across src/ (incl. src/engine/), tests/, and build/
 node tests/audit_fixes_test.js   # standalone audit regression tests
 node tests/run_tests.js          # full corpus regression suite
 node tests/undo_cli_test.js      # undo, folder structure, command line
 node tests/win_audit_test.js     # header parsing, dates, packing, Windows specifics
 node tests/inputs_test.js        # resize, metadata options, WebP and TIFF input
+node tests/deep_audit_test.js    # TIFF/HEIC/PNG fidelity, location removal, changed originals (22 Dec 2026 audit)
 node tests/portable_test.js      # everything stays in the data folder next to the exe
 node tests/stress_test.js <dir>  # stop mid-batch, full disk, name clashes, odd names (needs 12+ JPEGs)
 ```
@@ -77,6 +78,8 @@ The sample photos the regression suite uses are not included (some are personal,
 Version 1.0.0 (15 Dec 2026) is the first public release. Known limits:
 
 - HEIC → JPEG does not keep the HDR gain map.
+- Damage inside a HEIC picture that its decoder does not report cannot be detected (cut-off files are refused).
+- TIFF: Zstandard, LZMA, WebP and JPEG 2000 compression, separate colour planes, 4-bit gray and BigTIFF are not read; such files are left untouched.
 - Balanced and Maximum: the Butteraugli check skips up to 511 px at the right and bottom edge.
 - Motion-photo data is carried over byte for byte, verified on a Samsung file only.
 - Undo covers the last batch only.

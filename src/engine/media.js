@@ -102,6 +102,19 @@ function metaSegmentsFromJpeg(srcBuf) {
   return src.segs.filter((s) => segIs(s, 0xe1, 'Exif\0') || segIs(s, 0xe1, 'http://ns.adobe.com/') || segIs(s, 0xed, 'Photoshop 3.0') || segIs(s, 0xe2, 'ICC_PROFILE') || segIs(s, 0xe2, ISO_GAINMAP));
 }
 
+/** Other data stored in the header of a JPEG: comments, thermal pictures (FLIR), maker blocks. Kept with
+ *  "keep everything". Not included: what the encoder writes itself (APP0, Adobe APP14), indexes that
+ *  no longer fit (APP2), signatures that any new file breaks (C2PA in APP11), and optimizer marks. */
+function otherSegments(buf) {
+  const j = jpegSegments(buf);
+  if (!j) return [];
+  const known = metaSegmentsFromJpeg(buf) || [];
+  return j.segs.filter((s) => (s.marker === 0xfe ? !/^PixelPress|Optimized by JPEGmini/i.test(s.buf.toString('latin1', 4, 80))
+    : s.marker >= 0xe1 && s.marker <= 0xef && ![0xe2, 0xeb, 0xee].includes(s.marker) && !known.some((k) => k.buf === s.buf || k.buf.equals(s.buf))));
+}
+const isOther = (s) => s.marker === 0xfe || (s.marker >= 0xe1 && s.marker <= 0xef && s.marker !== 0xe2 && s.marker !== 0xee
+  && !segIs(s, 0xe1, 'Exif\0') && !segIs(s, 0xe1, 'http://ns.adobe.com/') && !segIs(s, 0xed, 'Photoshop 3.0'));
+
 function iccSegments(icc) {
   const max = 65519 - 14, n = Math.ceil(icc.length / max), out = [];
   for (let k = 0; k < n; k++) {
@@ -122,12 +135,13 @@ function transplantJpegMetadata(srcBufOrSegs, outBuf) {
   const iptc = segsIn.filter((s) => segIs(s, 0xed, 'Photoshop 3.0'));
   const icc = segsIn.filter((s) => segIs(s, 0xe2, 'ICC_PROFILE'));
   const iso = segsIn.filter((s) => segIs(s, 0xe2, ISO_GAINMAP));
+  const other = segsIn.filter(isOther);
   const outHasIcc = out.segs.some((s) => segIs(s, 0xe2, 'ICC_PROFILE'));
-  if (!exif.length && !xmp.length && !iptc.length && !iso.length && (outHasIcc || !icc.length)) return outBuf;
+  if (!exif.length && !xmp.length && !iptc.length && !iso.length && !other.length && (outHasIcc || !icc.length)) return outBuf;
   // Keep the encoder's tables/frame; drop its JFIF (Exif must follow SOI) and any APP1/APP13 it wrote.
   const keep = out.segs.filter((s) => !(s.marker === 0xe0 || s.marker === 0xe1 || s.marker === 0xed || segIs(s, 0xe2, 'MPF\0') || segIs(s, 0xe2, ISO_GAINMAP)));
   const parts = [Buffer.from([0xff, 0xd8]), ...exif.map((s) => s.buf), ...xmp.map((s) => s.buf), ...iso.map((s) => s.buf),
-    ...(outHasIcc ? [] : icc.map((s) => s.buf)), ...iptc.map((s) => s.buf), ...keep.map((s) => s.buf), out.rest];
+    ...(outHasIcc ? [] : icc.map((s) => s.buf)), ...iptc.map((s) => s.buf), ...other.map((s) => s.buf), ...keep.map((s) => s.buf), out.rest];
   return Buffer.concat(parts);
 }
 
@@ -348,6 +362,20 @@ function fixContainerLengths(segs, secondaries) {
   });
 }
 
+/** Print resolution of a JPEG that states it only in its JFIF header (scans, exports): 5 bytes or null. */
+function jfifDensity(buf) {
+  const j = jpegSegments(buf);
+  if (!j || j.segs.some((s) => segIs(s, 0xe1, 'Exif\0'))) return null;
+  const s = j.segs.find((x) => segIs(x, 0xe0, 'JFIF\0'));
+  return s && s.buf.length >= 16 && s.buf[11] ? Buffer.from(s.buf.subarray(11, 16)) : null;
+}
+function setJfifDensity(buf, density) {
+  const j = density && jpegSegments(buf);
+  if (!j) return buf;
+  const jfif = Buffer.concat([Buffer.from([0xff, 0xe0, 0, 16]), Buffer.from('JFIF\0\x01\x01', 'latin1'), density, Buffer.from([0, 0])]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), jfif, ...j.segs.filter((s) => s.marker !== 0xe0).map((s) => s.buf), j.rest]);
+}
+
 /** Insert (or replace) a PixelPress COM marker so later runs can recognise optimized files. */
 function addComment(buf, text) {
   const j = jpegSegments(buf);
@@ -365,7 +393,13 @@ function optimizedBy(buf) {
   return walkJpegHeader(buf, (m, i, len) => {
     if (m !== 0xfe) return undefined;
     const t = buf.toString('latin1', i + 4, i + 2 + len);
-    if (t.startsWith('PixelPress')) return 'PixelPress';
+    if (t.startsWith('PixelPress')) {
+      // A lossless repack leaves the picture as it was: it only counts when the file had been
+      // optimized before that. Otherwise "Lossless only" would block a later Smart run for good.
+      const lossless = /^PixelPress \S+ t=lossless(?: after=(PixelPress|JPEGmini))?/.exec(t);
+      if (!lossless) return 'PixelPress';
+      return lossless[1];
+    }
     if (/Optimized by JPEGmini/i.test(t)) return 'JPEGmini';
   }) || null;
 }
@@ -373,16 +407,29 @@ function optimizedBy(buf) {
 /** Everything a JPEG result needs before it is scored or saved: original EXIF/XMP/IPTC/ICC,
  *  and the HDR gain map / MPF images when the original still has them. */
 function finalizeJpeg(ctx, out) {
-  let b = transplantJpegMetadata(ctx.metaSegs || [], out);
+  let b = setJfifDensity(transplantJpegMetadata(ctx.metaSegs || [], out), ctx.density);
   const j = jpegSegments(b);
   if (j && j.segs.some((x) => segIs(x, 0xe2, 'MPF\0'))) { // never ship a dangling MPF index
     b = Buffer.concat([Buffer.from([0xff, 0xd8]), ...j.segs.filter((x) => !segIs(x, 0xe2, 'MPF\0')).map((x) => x.buf), j.rest]);
   }
-  b = addComment(b, `PixelPress ${APP_VERSION} t=${ctx.gates ? ctx.gates.target : ''}`);
+  b = addComment(b, `PixelPress ${APP_VERSION} t=${ctx.gates ? ctx.gates.target : ''}${ctx.before ? ` after=${ctx.before}` : ''}`);
   if (ctx.mpf && !ctx.mpf.invalid) b = attachMpf(b, ctx.mpf);
   if (ctx.trailer) b = Buffer.concat([b, ctx.trailer]); // offsets inside it count from the file end
   return b;
 }
+
+/** Does a PNG hold text beyond the EXIF and XMP read by pngMetaSegments? any = every kind of note;
+ *  otherwise only the blocks that can hide a location (ImageMagick's "Raw profile type xmp / iptc"). */
+function pngHasText(buf, any) {
+  for (let i = 8; i + 12 <= buf.length;) {
+    const len = buf.readUInt32BE(i), type = buf.toString('latin1', i + 4, i + 8);
+    if (i + 12 + len > buf.length || type === 'IEND') break;
+    if (/^(tEXt|zTXt|iTXt)$/.test(type) && (any || /^Raw profile type (?:xmp|iptc|8bim|app12)\0/i.test(buf.toString('latin1', i + 8, i + 8 + Math.min(len, 40))))) return true;
+    i += 12 + len;
+  }
+  return false;
+}
+const pngIsAnimated = (buf) => pngHasChunkBeforeIdat(buf, 'acTL');
 
 /** EXIF (eXIf / ImageMagick raw profile), XMP (iTXt) and ICC (iCCP) from a PNG, as JPEG segments. */
 function pngMetaSegments(buf) {
@@ -472,7 +519,7 @@ function orientRaw(img, o) {
   return { w: w2, h: h2, c, data: out };
 }
 
-/** Apply an EXIF orientation (2-8) to raw pixels. Returns RGBA, exact (no resampling). */
+/** Apply an EXIF orientation (2-8) to raw pixels (gray, RGB or RGBA). Returns RGBA, exact (no resampling). */
 function orientPixels(img, o) {
   const { w: W, h: H, c, data } = img;
   const swap = o >= 5;
@@ -486,6 +533,7 @@ function orientPixels(img, o) {
   for (let y2 = 0, di = 0; y2 < h2; y2++) {
     let si = ((y0 + y2 * dyy) * W + (x0 + y2 * dxy)) * c;
     if (c === 3) for (let x2 = 0; x2 < w2; x2++, si += step, di += 4) { out[di] = data[si]; out[di + 1] = data[si + 1]; out[di + 2] = data[si + 2]; out[di + 3] = 255; }
+    else if (c === 4) for (let x2 = 0; x2 < w2; x2++, si += step, di += 4) { out[di] = data[si]; out[di + 1] = data[si + 1]; out[di + 2] = data[si + 2]; out[di + 3] = data[si + 3]; }
     else for (let x2 = 0; x2 < w2; x2++, si += step, di += 4) { out[di] = out[di + 1] = out[di + 2] = data[si]; out[di + 3] = 255; }
   }
   return { w: w2, h: h2, rgba: out };
@@ -616,6 +664,19 @@ function imageDims(buf) {
   return null;
 }
 
+/** Start of a file, long enough to hold its picture size: 256 KB, or up to 24 MB for the rare JPEG whose
+ *  metadata (depth maps, extended XMP) pushes the size further back. Null when it cannot be read. */
+async function readHead(file, dimsOf = imageDims) {
+  let fd = null;
+  try {
+    fd = await fsp.open(file, 'r');
+    const take = async (n) => { const b = Buffer.alloc(n); const { bytesRead } = await fd.read(b, 0, n, 0); return b.subarray(0, bytesRead); };
+    const small = await take(256 * 1024);
+    if (small.length < 256 * 1024 || sniff(small) !== 'jpeg' || dimsOf(small)) return small;
+    return await take(Math.min((await fd.stat()).size, 24 * 1024 * 1024));
+  } catch { return null; } finally { if (fd) await fd.close().catch(() => {}); }
+}
+
 function memEstimate(dims, speed) {
   const mp = dims ? (dims.w * dims.h) / 1e6 : 12;
   // Instant runs no quality checker: measured peaks are ~10 MB/MP (Jpegli) and, for rotated
@@ -736,6 +797,7 @@ module.exports = {
   jpegSegments,
   segIs,
   metaSegmentsFromJpeg,
+  otherSegments,
   iccSegments,
   transplantJpegMetadata,
   jpegEnd,
@@ -750,8 +812,12 @@ module.exports = {
   fixContainerLengths,
   addComment,
   optimizedBy,
+  isOther,
+  jfifDensity,
   finalizeJpeg,
   pngMetaSegments,
+  pngHasText,
+  pngIsAnimated,
   readPnm,
   orientRaw,
   orientPixels,
@@ -763,6 +829,7 @@ module.exports = {
   jpegNeedsDecode,
   jpegSampling,
   imageDims,
+  readHead,
   memEstimate,
   jpegQuality,
   exifMake,
