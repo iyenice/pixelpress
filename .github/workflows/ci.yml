@@ -36,5 +36,8 @@ jobs:
           bash -n build/build.sh build/pack.sh
           python3 -m py_compile build/fixed.py
 
+      - name: Install the app's own libraries (HEIC and TIFF readers)
+        run: npm ci --omit=dev --ignore-scripts
+
       - name: Run standalone audit & unit test suites
         run: npm test
