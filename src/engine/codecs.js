@@ -43,6 +43,10 @@ const {
   spliceApp14,
   extractPngMeta,
   joinIcc,
+  iccUse,
+  pngWithoutIcc,
+  isIccSeg,
+  jpegWithIcc,
   fixContainerLengths,
   finalizeJpeg,
   pngMetaSegments,
@@ -205,7 +209,7 @@ function jpegliProgLevel(opts) {
  *  what they would read from the work copy depends on the format and on the program, and could still
  *  hold a location that was to be removed. */
 async function writeSideMeta(ctx) {
-  const m = extractPngMeta(ctx.metaSegs) || {}, tiff = m.exifTiff || ctx.bigExif || null, icc = joinIcc(ctx.metaSegs);
+  const m = extractPngMeta(ctx.metaSegs) || {}, tiff = m.exifTiff || ctx.bigExif || null, icc = joinIcc(ctx.lateIcc || ctx.metaSegs);
   ctx.side = { exifTiff: tiff, xmp: m.xmp || null, icc };
   if (tiff) { await fsp.writeFile(path.join(ctx.tmp, 'exif.tif'), tiff); await fsp.writeFile(path.join(ctx.tmp, 'exif.bin'), Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])); }
   if (m.xmp) await fsp.writeFile(path.join(ctx.tmp, 'xmp.xml'), m.xmp);
@@ -348,7 +352,7 @@ function qualityProblem(c, ctx) {
 
 /** Secant search on the quality knob: smallest output meeting the SSIMULACRA2 target
  *  and the grain-retention floor, with early termination. */
-async function searchEncoder(ctx, key, onStage, maxProbes) {
+async function searchEncoder(ctx, key, onStage, maxProbes, startK = null) {
   const enc = ENCODERS[key];
   const g = ctx.gates, sp = ctx.speed;
   if (enc.prepare) await enc.prepare(ctx);
@@ -372,8 +376,10 @@ async function searchEncoder(ctx, key, onStage, maxProbes) {
     return p;
   };
   const aim = g.target + sp.tol / 2;
-  let k = clamp(enc.predict(g.target));
-  for (let i = 0; i < maxProbes; i++) {
+  let k = clamp(startK != null ? startK : enc.predict(g.target));
+  // Up to 3 tries more for the main encoder when nothing has passed yet: it is often a hair short.
+  const goOn = (i) => i < maxProbes || (key === ctx.primary && i < maxProbes + 3 && !probes.some((p) => p.pass));
+  for (let i = 0; goOn(i); i++) {
     if (probes.some((p) => Math.abs(p.k - k) < enc.step * 0.5)) break;
     const p = await tryK(k);
     const best = probes.filter((x) => x.pass).sort((a, b) => a.size - b.size)[0];
@@ -396,7 +402,13 @@ async function searchEncoder(ctx, key, onStage, maxProbes) {
     }
     if (next == null || !isFinite(next)) next = p.k + (aim - p.s2) / enc.slope;
     // Grain failure with a passing score: need more quality than the score suggests.
-    if (p.s2 >= g.target && p.grain < g.grainMin) next = Math.max(next, p.k + enc.step * 4 * (enc.int ? 1 : 3));
+    if (p.s2 >= g.target && p.grain < g.grainMin) {
+      const far = p.k + enc.step * 4 * (enc.int ? 1 : 3), near = p.k + enc.step * (enc.int ? 1 : 2);
+      // With two tries, their grain tells how far to go; a blind step often overshot by a lot.
+      const q = probes.filter((x) => x !== p && x.grain != null && x.k !== p.k).sort((a, b) => Math.abs(a.k - p.k) - Math.abs(b.k - p.k))[0];
+      const rise = q ? (p.grain - q.grain) / (p.k - q.k) : 0;
+      next = Math.max(next, rise > 0 ? Math.max(near, Math.min(far, p.k + (g.grainMin + 0.03 - p.grain) / rise)) : far);
+    }
     // Stay strictly inside the bracket.
     if (lo != null && next <= lo) next = hi != null ? (lo + hi) / 2 : lo + enc.step * (enc.int ? 1 : 3);
     if (hi != null && next >= hi) next = lo != null ? (lo + hi) / 2 : hi - enc.step * (enc.int ? 1 : 3);
@@ -457,10 +469,14 @@ async function buildCandidates(file, opts, onStage) {
   catch (e) { await fsp.rm(tmp, RM_DIR).catch(() => {}); throw e; } // never leave temp files behind
 }
 
+const BAD_ICC = 'The colour profile of this picture is damaged or made for another kind of picture - not carried over';
+const isGray = (rgba) => { for (let i = 0; i < rgba.length; i += 4) if (rgba[i] !== rgba[i + 1] || rgba[i] !== rgba[i + 2]) return false; return true; };
+
 async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpeg, ext, tmp, kind }) {
   const pol = metaPolicy(opts), fmtsIn = opts.formats || {};
   const note = (t) => { (ctx.notes = ctx.notes || []).push(t); };
   const ctx = { tmp, inName: 'in' + (isJpeg ? '.jpg' : '.png'), isJpeg, wasJpeg: isJpeg, isHeic, opts };
+  let work = head; // what the encoders read (a JPEG may lose an unusable colour profile first)
   ctx.gates = qualityGates(opts);
   ctx.speed = SPEED[opts.speed] || SPEED.balanced;
   if (isJpeg) {
@@ -486,6 +502,15 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
       const e = new Error('CMYK JPEG (print file) - converting to RGB would change its colours; only a lossless repack is attempted');
       e.keepLossless = true; throw e;
     }
+    // A profile the encoder refuses (black-and-white scans often carry an RGB one): encoded without it.
+    const icc = joinIcc(ctx.metaSegs), use = icc ? iccUse(icc, jpegComponents(head) === 1) : 'ok';
+    if (use !== 'ok') {
+      if (use === 'later' && !extractMpf(head)) ctx.lateIcc = ctx.metaSegs.filter(isIccSeg);
+      else note(BAD_ICC);
+      ctx.metaSegs = ctx.metaSegs.filter((s) => !isIccSeg(s));
+      work = jpegWithIcc(head, []);
+      await fsp.writeFile(path.join(tmp, ctx.inName), work);
+    }
   }
   if (isHeic) {
     // Kept as it is instead of being converted: the result would lose or change something for good.
@@ -505,6 +530,11 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
       // in replace mode the other pictures would leave the folder together with the original
       if (opts.outputMode === 'overwrite') throw asIs(`${what} - replacing it would lose the others, so it is not converted`);
       note(`${what} - only the ${kind === 'tiff' ? 'largest' : 'main'} picture was converted`);
+    }
+    if (raw.icc && iccUse(raw.icc, false) !== 'ok') {
+      if (iccUse(raw.icc, false) === 'later') { ctx.lateIcc = iccSegments(raw.icc); raw.icc = null; }
+      else if (!raw.hasAlpha && iccUse(raw.icc, true) === 'ok' && isGray(raw.rgba)) raw.gray = true; // a gray profile needs a gray file
+      else { raw.icc = null; note(BAD_ICC); }
     }
     let segs = [raw.exifTiff ? exifSegOf(raw.exifTiff) : null, raw.xmp ? xmpSegOf(raw.xmp) : null, raw.iptc || null, ...(raw.icc ? iccSegments(raw.icc) : [])].filter(Boolean);
     let exifTooBig = !!(raw.exifTiff && !segs.some((x) => segIs(x, 0xe1, 'Exif\0')));
@@ -541,7 +571,16 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     ctx.dims = { w: h.width, h: h.height };
   } else {
     if (!ctx.copied) await fsp.writeFile(path.join(tmp, ctx.inName), head);
-    if (!isJpeg) ctx.metaSegs = pngMetaSegments(head);
+    if (!isJpeg) {
+      ctx.metaSegs = pngMetaSegments(head);
+      const icc = joinIcc(ctx.metaSegs);
+      // The encoders refuse a PNG whose profile is damaged or for another kind of picture (programs ignore such a profile).
+      if (opts.pngLossy && opts.mode === 'smart' && icc && (iccUse(icc, head[25] === 0 || head[25] === 4) === 'bad' || ((head[25] === 0 || head[25] === 4) && icc.toString('latin1', 16, 20) !== 'GRAY'))) {
+        head = pngWithoutIcc(head); note(BAD_ICC);
+        ctx.metaSegs = ctx.metaSegs.filter((s) => !isIccSeg(s));
+        await fsp.writeFile(path.join(tmp, ctx.inName), head);
+      }
+    }
     const pngExif = !isJpeg && (extractPngMeta(ctx.metaSegs) || {}).exifTiff, pngTurn = pngExif ? exifOrientation(pngExif) : 1;
     if (isJpeg) ctx.mpf = extractMpf(head); // HDR gain map / secondary images, if intact
     if (isJpeg) {
@@ -566,7 +605,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         const o1 = isJpeg ? (opts.autoRotate === false ? o0 : 1) : pngTurn;
         if (pol === 'none' && o1 > 1) ctx.metaSegs = [exifSegOf(minimalExifTiff(o1)), ...ctx.metaSegs];
         // the work copy must not carry what was removed (WebP/AVIF/JPEG XL encoders read it from there)
-        if (isJpeg) await fsp.writeFile(path.join(tmp, ctx.inName), rewriteJpegMeta(head, ctx.metaSegs));
+        if (isJpeg) await fsp.writeFile(path.join(tmp, ctx.inName), rewriteJpegMeta(work, ctx.metaSegs));
       }
     }
     if (!isJpeg && opts.resize && resizeTarget(ctx.dims ? ctx.dims.w : 0, ctx.dims ? ctx.dims.h : 0, opts.resize)) note('Resize is not applied to PNG files');
@@ -673,6 +712,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
   const candidates = [];
   const errors = [];
   if (fmts.webp || fmts.avif || fmts.jxl) await writeSideMeta(ctx);
+  if (ctx.lateIcc && (fmts.avif || fmts.jxl)) note('The unusual colour profile of this picture does not fit into AVIF or JPEG XL files');
   if (ctx.metaStripped) note(pol === 'none' ? 'Metadata removed (colour profile kept)' : 'Location data removed' + (!isJpeg && !isHeic ? ' (text notes stored in this PNG went with it)' : ''));
   if (ctx.resized && ctx.dims) note(`Resized to ${ctx.dims.w} x ${ctx.dims.h}`);
   ctx.scorer = new Scorer(tmp, ctx.inName);
@@ -685,12 +725,13 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     note('Screenshot or graphic detected - stricter quality and full colour detail used');
   }
   try {
+    const grayProfile = ctx.side && ctx.side.icc && ctx.side.icc.toString('latin1', 16, 20) === 'GRAY'; // WebP pictures are always RGB
     const animated = !isJpeg && !isHeic && pngIsAnimated(head); // any other format would keep only the first picture
     for (const [key, L] of Object.entries(LOSSLESS)) {
       if (isHeic) break; // a lossless copy of a decoded HEIC is always far larger
       const allowed = key === 'png' ? !isJpeg : (key === 'jxl' ? fmts.jxl : fmts.webp);
       if (!allowed) continue;
-      if ((isJpeg ? !L.forJpeg : !L.forPng) || (animated && key !== 'png')) continue;
+      if ((isJpeg ? !L.forJpeg : !L.forPng) || (animated && key !== 'png') || (grayProfile && key === 'webp')) continue;
       if (opts.mode === 'smart' && (opts.speed === 'fast' || opts.speed === 'instant') && key !== 'png') continue;
       onStage(L.label);
       const out = `ll_${key}${L.ext}`;
@@ -713,6 +754,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
       if (!mozOk && keys.includes('mozjpeg')) { errors.push('MozJPEG: skipped (PNG has a colour profile)'); keys = keys.filter((k) => k !== 'mozjpeg'); }
       // The bundled AVIF encoder turns 16-bit gray PNGs almost white.
       if (!isJpeg && !isHeic && head[24] === 16 && (head[25] === 0 || head[25] === 4) && keys.includes('avif')) { errors.push('AVIF: skipped (16-bit gray PNG)'); keys = keys.filter((k) => k !== 'avif'); }
+      if (grayProfile && keys.includes('webp')) { errors.push('WebP: skipped (gray colour profile)'); keys = keys.filter((k) => k !== 'webp'); }
       ctx.primary = keys.includes('jpegli') ? 'jpegli' : keys[0];
       if (opts.speed === 'fast' || opts.speed === 'instant') keys = keys.filter((k) => k === ctx.primary);
       if (ctx.speed.oneShot && ctx.primary) {
@@ -723,9 +765,11 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         const out = `${ctx.primary}_0${enc.ext}`;
         onStage(`${enc.label} ${enc.show(k)}`);
         const r = await slotted(1, () => enc.encode(ctx, k, out));
-        if (r.code !== 0 || !fs.existsSync(path.join(tmp, out))) throw new Error(`${enc.label}: ${tail(r)}`);
-        if (enc.family === 'jpg') await fsp.writeFile(path.join(tmp, out), finalizeJpeg(ctx, await fsp.readFile(path.join(tmp, out))));
-        candidates.push({
+        const made = r.code === 0 && fs.existsSync(path.join(tmp, out));
+        if (!made && !candidates.length) throw new Error(`${enc.label}: ${tail(r)}`);
+        if (!made) errors.push(`${enc.label}: ${tail(r)}`); // the lossless result still counts
+        if (made && enc.family === 'jpg') await fsp.writeFile(path.join(tmp, out), finalizeJpeg(ctx, await fsp.readFile(path.join(tmp, out))));
+        if (made) candidates.push({
           key: ctx.primary, label: enc.label, ext: enc.ext, family: enc.family, file: out,
           size: (await fsp.stat(path.join(tmp, out))).size, score: null, setting: enc.show(k), k, belowTarget: false, probes: 1,
         });
@@ -735,7 +779,10 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
       const runKey = async (k) => {
         try {
           const n = k === ctx.primary ? ctx.speed.probes : ctx.speed.probesOther || ctx.speed.probes;
-          candidates.push(await searchEncoder(ctx, k, onStage, n));
+          // Jpegli's result tells how demanding this photo is, and with that where MozJPEG will end up
+          // (within 2.5 steps on 36 of 48 test photos; the fixed starting point missed by 7).
+          const j = k === 'mozjpeg' && candidates.find((c) => c.key === 'jpegli' && !c.belowTarget);
+          candidates.push(await searchEncoder(ctx, k, onStage, n, j ? 86 - 11.6 * Math.log(-j.k) : null));
         } catch (e) { errors.push(String(e.message || e)); }
       };
       if (ctx.primary && keys.includes(ctx.primary)) await runKey(ctx.primary);
@@ -785,6 +832,10 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         errors.push(`${winner.label} ${winner.setting}: could not be validated - rejected`);
         winner.rejected = true; winner = null;
       }
+    }
+    if (ctx.lateIcc) for (const c of candidates) {
+      if (c.family !== 'jpg' || c.rejected) continue;
+      const f = path.join(tmp, c.file); await fsp.writeFile(f, jpegWithIcc(await fsp.readFile(f), ctx.lateIcc)); c.size = (await fsp.stat(f)).size;
     }
     candidates.sort((a, b) => a.size - b.size);
     // errors: encoder failures and rejected results; notes: information about the photo

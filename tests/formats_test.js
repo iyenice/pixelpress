@@ -37,6 +37,14 @@ const png = (meta) => heic.encodePNGraw(W, Ht, 3, px, null, 1, meta);
   let threw = false; try { I.webpWithMeta(Buffer.from('nonsense'), {}); } catch { threw = true; } check('WebP: anything else is refused', threw);
   const p1 = heic.pngWithMeta(png(null), { exifTiff: exif(1), xmp: xmp(false) }); check('PNG: camera data goes right after the header', pngChunks(p1).map((x) => x[0]).join().startsWith('IHDR,eXIf,iTXt'));
 
+  // ---- colour profiles
+  const tag = (t, d) => [t, d], curve = Buffer.concat([Buffer.from('curv\0\0\0\0\0\0\0\x01\x02\x33\0\0', 'latin1')]), xyz = (...v) => { const b = Buffer.alloc(20); b.write('XYZ ', 0, 'latin1'); v.forEach((x, i) => b.writeInt32BE(Math.round(x * 65536), 8 + i * 4)); return b; };
+  const profile = (space, tags, version = 2) => { const t = Buffer.alloc(4 + tags.length * 12), d = []; let at = 128 + t.length; t.writeUInt32BE(tags.length, 0); tags.forEach(([n, b], i) => { t.write(n, 4 + i * 12, 'latin1'); t.writeUInt32BE(at, 8 + i * 12); t.writeUInt32BE(b.length, 12 + i * 12); d.push(b); at += b.length; });
+    const h = Buffer.alloc(128); h.writeUInt32BE(at, 0); h[8] = version; h.write('mntr' + space + 'XYZ ', 12, 'latin1'); h.write('acsp', 36, 'latin1'); [0.9642, 1, 0.8249].forEach((x, i) => h.writeInt32BE(Math.round(x * 65536), 68 + i * 4)); return Buffer.concat([h, t, ...d]); };
+  const white = tag('wtpt', xyz(0.9642, 1, 0.8249)), colours = [tag('rXYZ', xyz(0.60974, 0.31111, 0.01947)), tag('gXYZ', xyz(0.20528, 0.62567, 0.06087)), tag('bXYZ', xyz(0.14919, 0.06322, 0.74457))], curves = ['rTRC', 'gTRC', 'bTRC'].map((t) => tag(t, curve));
+  const rgbP = profile('RGB ', [white, ...colours, ...curves]), grayP = profile('GRAY', [white, tag('kTRC', curve)]), noCurves = profile('RGB ', [white, ...colours]);
+  check('colour profiles: usable, for later, or not at all', M.iccUse(rgbP, false) === 'ok' && M.iccUse(grayP, true) === 'ok' && M.iccUse(rgbP, true) === 'later' && M.iccUse(noCurves, false) === 'later' && M.iccUse(profile('RGB ', [white, ...colours, ...curves], 5), false) === 'later' && M.iccUse(grayP, false) === 'bad' && M.iccUse(rgbP.subarray(0, 250), false) === 'bad' && M.iccUse(Buffer.alloc(500), false) === 'bad');
+
   const map = process.env.PIXELPRESS_BINMAP ? JSON.parse(process.env.PIXELPRESS_BINMAP) : null, has = (n) => (map ? !!map[n] : R.hasBin(n)), tool = (n) => (map ? map[n] : R.exe(n));
   if (!['cjpegli', 'djpeg', 'jpegtran', 'cwebp', 'dwebp', 'avifenc', 'avifdec', 'cjxl', 'djxl', 'oxipng'].every(has)) console.log('SKIP whole runs (no encoders here)');
   else {
@@ -49,6 +57,20 @@ const png = (meta) => heic.encodePNGraw(W, Ht, 3, px, null, 1, meta);
       const r = await go(src[kind], fmt, { metadata }), b = r.ok ? plain(fs.readFileSync(r.dest)) : Buffer.alloc(0), got = { file: r.ok && r.dest.endsWith('.' + fmt), camera: b.includes('CanonTest'), xmp: b.includes('KeepMe'), place: b.includes(GPS) || b.includes('9.87654') };
       check(`${kind} to ${fmt}, metadata ${metadata}`, got.file && got.camera === (metadata !== 'none') && got.xmp === (metadata !== 'none') && got.place === (metadata === 'all'), JSON.stringify([got, r.error || r.errors, (r.candidates || []).map((x) => [x.label, x.size])]));
     }
+    // photos whose colour profile the encoder refuses
+    const profOf = (f) => M.joinIcc(M.jpegSegments(fs.readFileSync(f)).segs), gpx = Buffer.alloc(W * Ht); for (let i = 0; i < gpx.length; i++) gpx[i] = px[i * 3];
+    fs.writeFileSync(path.join(T, 'g.pgm'), Buffer.concat([Buffer.from(`P5\n${W} ${Ht}\n255\n`), gpx])); spawnSync(tool('cjpegli'), ['g.pgm', 'g.jpg', '-q', '95'], { cwd: T }); const GJ = fs.readFileSync(path.join(T, 'g.jpg'));
+    const rows = [['gray photo with an RGB profile', GJ, rgbP, true], ['photo with a profile without curves', J, noCurves, true], ['photo with a damaged profile', J, Buffer.alloc(500, 1), false], ['colour photo with a gray profile', J, grayP, false]];
+    for (const [name, base0, icc0, kept] of rows) for (const o of [{ speed: 'instant' }, { speed: 'fast' }, { speed: 'instant', resize: { mode: 'long', value: 200 } }]) {
+      const q = await go(put('icc.jpg', M.jpegWithIcc(base0, M.iccSegments(icc0))), 'jpegli', o), got = q.ok && profOf(q.dest); check(`${name} is compressed (${o.resize ? 'resized' : o.speed}), profile ${kept ? 'kept' : 'dropped and said so'}`, q.ok && !q.keptOriginal && (kept ? !!got && got.equals(icc0) : !got && /colour profile/.test(q.errors.join())), JSON.stringify([q.error, q.errors]));
+    }
+    const ifd = [[256, 4, W], [257, 4, Ht], [258, 3, 8], [259, 3, 1], [262, 3, 1], [273, 4, 8], [277, 3, 1], [278, 4, Ht], [279, 4, gpx.length], [34675, 7, 8 + gpx.length]], tb = Buffer.alloc(2 + ifd.length * 12 + 4), th = Buffer.from('II*\0\0\0\0\0', 'latin1'); th.writeUInt32LE(8 + gpx.length + grayP.length, 4); tb.writeUInt16LE(ifd.length, 0);
+    ifd.forEach(([t, ty, v], i) => { const e = 2 + i * 12; tb.writeUInt16LE(t, e); tb.writeUInt16LE(ty, e + 2); tb.writeUInt32LE(t === 34675 ? grayP.length : 1, e + 4); tb.writeUInt32LE(v, e + 8); });
+    for (const speed of ['instant', 'fast']) { const q = await go(put('scan.tif', Buffer.concat([th, gpx, grayP, tb])), 'jpegli', { speed }); check(`gray TIFF scan with a gray profile (${speed})`, q.ok && q.dest.endsWith('.jpg') && M.jpegComponents(fs.readFileSync(q.dest)) === 1 && profOf(q.dest).equals(grayP), JSON.stringify([q.error, q.errors])); }
+    // the search does not give up when the last try was just short
+    fs.copyFileSync(path.join(T, 'p.jpg'), path.join(T, 'in.jpg')); let k = 0; // grain kept rises with the setting: 0.70 is reached at d 0.80
+    const sctx = { tmp: T, inName: 'in.jpg', isJpeg: true, primary: 'jpegli', metaSegs: [], opts: { speed: 'balanced' }, gates: { target: 80, grainMin: 0.7 }, speed: { tol: 1.2 }, scorer: { score: async () => ({ s2: 90, grain: 0.9 + 0.25 * k, ba: -1 }) } };
+    const found = await m.searchEncoder(sctx, 'jpegli', (t) => { k = -parseFloat(t.split('d ')[1]); }, 3); check('the search tries on when the last try was just short, and does not overshoot', !found.belowTarget && found.probes === 4 && found.k >= -0.8 && found.k < -0.55, JSON.stringify(found));
     // PNG that stays a PNG
     const gama = chunk('gAMA', Buffer.from([0, 0, 0xb1, 0x8f])), full = png({ exifTiff: exif(6), xmp: xmp(true) }), withGama = put('c.png', Buffer.concat([full.subarray(0, 33), chunk('iCCP', Buffer.concat([Buffer.from('p\0\0', 'latin1'), zlib.deflateSync(icc)])), gama, chunk('tEXt', Buffer.from('Comment\0secret', 'latin1')), full.subarray(33)]));
     let r = await go(withGama, 'jpegli', { pngLossy: false, metadata: 'none' }), k = pngChunks(fs.readFileSync(r.dest)), ids = k.map((x) => x[0]);

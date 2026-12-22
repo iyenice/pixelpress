@@ -348,6 +348,30 @@ function joinIcc(segs) {
   return parts.length ? Buffer.concat(parts.map((x) => x.buf.subarray(18))) : null;
 }
 
+/** What can be done with a colour profile for a gray (or colour) picture:
+ *  'ok'    the encoders take it;
+ *  'later' they refuse it (an RGB profile on a gray picture, no tone curves, version 5) although other
+ *          programs may use it: the picture is encoded without it and gets it back at the end;
+ *  'bad'   damaged, or a gray profile on a colour picture: no program can use it. */
+function iccUse(icc, gray) {
+  if (!icc || icc.length < 132) return 'bad';
+  const size = icc.readUInt32BE(0), n = icc.readUInt32BE(128), space = icc.toString('latin1', 16, 20), tags = new Set();
+  if (size < 132 || size > icc.length || icc.toString('latin1', 36, 40) !== 'acsp' || !n || n > 200 || 132 + n * 12 > size) return 'bad';
+  for (let k = 132; k < 132 + n * 12; k += 12) { const at = icc.readUInt32BE(k + 4), len = icc.readUInt32BE(k + 8); if (at < 128 || at + len > size) return 'bad'; tags.add(icc.toString('latin1', k, k + 4)); }
+  if (space !== 'RGB ' && !(space === 'GRAY' && gray)) return 'bad';
+  const curves = tags.has('A2B0') || (space === 'GRAY' ? ['kTRC'] : ['rTRC', 'gTRC', 'bTRC']).every((t) => tags.has(t));
+  return curves && icc[8] <= 4 && (space === 'GRAY') === gray ? 'ok' : 'later';
+}
+const isIccSeg = (s) => segIs(s, 0xe2, 'ICC_PROFILE');
+/** The same JPEG without its colour profile / with these profile segments put in. */
+function jpegWithIcc(buf, segs) {
+  const j = jpegSegments(buf); if (!j) return buf;
+  const keep = j.segs.filter((s) => !isIccSeg(s)); let at = 0;
+  while (at < keep.length && (keep[at].marker === 0xe0 || keep[at].marker === 0xe1)) at++;
+  keep.splice(at, 0, ...segs);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), ...keep.map((s) => s.buf), j.rest]);
+}
+
 /** Android Ultra HDR keeps the gain map's byte length in the main XMP (GContainer). */
 function fixContainerLengths(segs, secondaries) {
   return segs.map((s) => {
@@ -793,7 +817,15 @@ async function looksLikeGraphic(ctx) {
   return gray ? top >= 0.85 : true;
 }
 
+/** The same PNG without its colour profile. */
+function pngWithoutIcc(buf) {
+  const keep = [buf.subarray(0, 8)];
+  for (let i = 8; i + 12 <= buf.length;) { const end = i + 12 + buf.readUInt32BE(i); if (buf.toString('latin1', i + 4, i + 8) !== 'iCCP') keep.push(buf.subarray(i, end)); i = end; }
+  return Buffer.concat(keep);
+}
+
 module.exports = {
+  pngWithoutIcc,
   INPUT_EXT,
   HEIC_EXT,
   ISO_GAINMAP,
@@ -815,6 +847,9 @@ module.exports = {
   spliceApp14,
   extractPngMeta,
   joinIcc,
+  iccUse,
+  isIccSeg,
+  jpegWithIcc,
   fixContainerLengths,
   addComment,
   optimizedBy,

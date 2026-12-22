@@ -389,17 +389,18 @@ async function heicDecode(buf) {
 }
 
 /** Decoded pixels + metadata -> the work files the encoders read (PNG, and a PPM for MozJPEG). */
-function rasterToInput({ rgba, width, height, hasAlpha, icc, exifTiff, xmp, needPpm = true }) {
+function rasterToInput({ rgba, width, height, hasAlpha, gray = false, icc, exifTiff, xmp, needPpm = true }) {
   const exifSeg = exifTiff ? exifSegment(exifTiff) : null;
   const meta = exifTiff || xmp ? { exifTiff: exifTiff || null, xmp: xmp || null } : null;
   // stored, not compressed: a work file read once by the encoder (compressing took longer than decoding)
-  const png = encodePNG(width, height, rgba, hasAlpha, icc, 0, false, meta);
+  const png = encodePNG(width, height, rgba, hasAlpha, icc, 0, gray, meta);
   let ppmFile = null;
   if (needPpm) {
-    const hdr = Buffer.from(`P6\n${width} ${height}\n255\n`, 'ascii');
-    ppmFile = Buffer.allocUnsafeSlow(hdr.length + width * height * 3);
+    const hdr = Buffer.from(`${gray ? 'P5' : 'P6'}\n${width} ${height}\n255\n`, 'ascii');
+    ppmFile = Buffer.allocUnsafeSlow(hdr.length + width * height * (gray ? 1 : 3));
     hdr.copy(ppmFile);
-    for (let i = 0, j = hdr.length, n = width * height * 4; i < n; i += 4, j += 3) { ppmFile[j] = rgba[i]; ppmFile[j + 1] = rgba[i + 1]; ppmFile[j + 2] = rgba[i + 2]; }
+    if (gray) for (let i = 0, j = hdr.length, n = width * height * 4; i < n; i += 4, j++) ppmFile[j] = rgba[i];
+    else for (let i = 0, j = hdr.length, n = width * height * 4; i < n; i += 4, j += 3) { ppmFile[j] = rgba[i]; ppmFile[j + 1] = rgba[i + 1]; ppmFile[j + 2] = rgba[i + 2]; }
   }
   return { png, ppm: ppmFile, width, height, hasAlpha, icc, exifSeg, exifTiff, xmp: xmp || null };
 }

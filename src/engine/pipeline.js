@@ -203,7 +203,7 @@ async function compressOneInner(listed, opts, outRootIn, onStage) {
         // Nothing applicable (e.g. transparent HEIC with JPEG-only output): keep the original untouched.
         if (b.ctx.resized) return { ok: false, error: 'Not resized: no enabled format can store this picture (transparency) - original left untouched', candidates: summary };
         if (b.ctx.metaStripped) throw new Error(NO_STRIP);
-        const note = [opts.mode === 'lossless' ? 'Lossless only: this kind of file cannot be made smaller without loss - original kept' : 'No enabled format supports this image (transparency) - original kept'];
+        const note = [opts.mode === 'lossless' ? 'Lossless only: this kind of file cannot be made smaller without loss - original kept' : 'No enabled format supports this image (transparency or gray colour profile) - original kept'];
         if (staysInPlace(opts)) return { ok: true, dest: src, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
         const dest = await copyKeptOriginal(src, ext, opts, outRoot);
         return { ok: true, dest, newSize: file.size, keptOriginal: true, winner: null, candidates: summary, errors: note };
