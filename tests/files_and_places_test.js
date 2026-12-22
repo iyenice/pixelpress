@@ -72,6 +72,15 @@ async function offline(dir, fn) { const real = fs.existsSync, root = path.parse(
     check('"Save as" over the photo itself sends the original to the Recycle Bin', r.ok && r.replaced && fs.existsSync(path.join(BIN, 'orig.jpg')) && fs.readFileSync(path.join(BIN, 'orig.jpg')).equals(J) && fs.statSync(one).size < J.length, JSON.stringify(r));
     saveTo = { canceled: false, filePath: path.join(T, 'one', 'copy.jpg') }; const two = put('one/keep.jpg', J), a2 = await H.analyze(ev, { file: { path: two, size: J.length }, opts: O, prevId: a.id });
     r = await H['save-candidate'](ev, { id: a2.id, key: a2.winnerKey, mode: 'saveas', opts: O }); check('"Save as" under another name leaves the original alone', r.ok && !r.replaced && fs.readFileSync(two).equals(J) && fs.existsSync(saveTo.filePath), JSON.stringify(r));
+    // a virus scanner holds a file for a moment while originals are replaced
+    const busy = (code) => Object.assign(new Error(code + ': busy'), { code }), realRename = fs.promises.rename, realTrash = fake.shell.trashItem;
+    for (const [what, times] of [['the new file', 2], ['the original', 1]]) {
+      const f = put(`busy${times}/x${times}.jpg`, J); let left = times;
+      if (times === 2) fs.promises.rename = async (a, z) => { if (left && String(z) === f) { left--; throw busy('EBUSY'); } return realRename(a, z); };
+      else fake.shell.trashItem = async (p) => { if (left) { left--; throw busy('EPERM'); } return realTrash(p); };
+      b = await m.runBatch([{ path: f, size: 1, rel: '' }], { ...O, outputMode: 'overwrite' }, null, () => {}); fs.promises.rename = realRename; fake.shell.trashItem = realTrash;
+      check(`replacing works when ${what} is held for a moment`, b.results[0].ok && left === 0 && fs.statSync(f).size < J.length && fs.readFileSync(path.join(BIN, `x${times}.jpg`)).equals(J) && !fs.existsSync(path.join(path.dirname(f), 'PixelPress originals')) && fs.readdirSync(path.dirname(f)).length === 1, JSON.stringify(b.results[0]));
+    }
     const dj = put('dji.jpg', Buffer.concat([J.subarray(0, 2), xmpSeg('<d drone-dji:GpsLatitude="+41.045"/>'), J.subarray(2)]));
     for (const q of [0, 95]) { b = await m.runBatch([{ path: dj, size: 1, rel: '' }], { ...O, metadata: 'no-location', skipBelowQuality: q }, path.join(T, 'dj' + q), () => {}); check(`DJI photo: no coordinates in the result (${q ? 'kept photo' : 'compressed'})`, b.results[0].ok && !fs.readFileSync(b.results[0].dest).includes('41.045'), JSON.stringify(b.results[0].error || b.results[0].errors)); }
     await H['drop-session'](ev, a2.id);

@@ -71,6 +71,11 @@ const png = (meta) => heic.encodePNGraw(W, Ht, 3, px, null, 1, meta);
     fs.copyFileSync(path.join(T, 'p.jpg'), path.join(T, 'in.jpg')); let kNow = 0; // grain kept rises with the setting: 0.70 is reached at d 0.80
     const sctx = { tmp: T, inName: 'in.jpg', isJpeg: true, primary: 'jpegli', metaSegs: [], opts: { speed: 'balanced' }, gates: { target: 80, grainMin: 0.7 }, speed: { tol: 1.2 }, scorer: { score: async () => ({ s2: 90, grain: 0.9 + 0.25 * kNow, ba: -1 }) } };
     const found = await m.searchEncoder(sctx, 'jpegli', (t) => { kNow = -parseFloat(t.split('d ')[1]); }, 3); check('the search tries on when the last try was just short, and does not overshoot', !found.belowTarget && found.probes === 4 && found.k >= -0.8 && found.k < -0.55, JSON.stringify(found));
+    if (has('ppscore')) { // the final check alone gives the same Butteraugli values as score and check together
+      fs.writeFileSync(path.join(T, 'in.jpg'), J); spawnSync(tool('cjpegli'), ['p.jpg', 'low.jpg', '-d', '3'], { cwd: T });
+      const lines = spawnSync(tool('ppscore'), ['in.jpg', '--threads', '3'], { cwd: T, input: 'BA low.jpg\nBO low.jpg\nlow.jpg\nquit\n', encoding: 'utf8' }).stdout.split(/\r?\n/).slice(1, 4).map((l) => l.split(' '));
+      check('quality checker: Butteraugli alone, together and score alone agree', lines.every((l) => l[0] === 'OK') && lines[0].slice(2, 6).join() === lines[1].slice(2, 6).join() && lines[1][1] === '-1' && lines[0][1] === lines[2][1] && +lines[0][2] > 0, JSON.stringify(lines));
+    }
     // PNG that stays a PNG
     const gama = chunk('gAMA', Buffer.from([0, 0, 0xb1, 0x8f])), full = png({ exifTiff: exif(6), xmp: xmp(true) }), withGama = put('c.png', Buffer.concat([full.subarray(0, 33), chunk('iCCP', Buffer.concat([Buffer.from('p\0\0', 'latin1'), zlib.deflateSync(icc)])), gama, chunk('tEXt', Buffer.from('Comment\0secret', 'latin1')), full.subarray(33)]));
     let r = await go(withGama, 'jpegli', { pngLossy: false, metadata: 'none' }), k = pngChunks(fs.readFileSync(r.dest)), ids = k.map((x) => x[0]);

@@ -18,6 +18,7 @@
 #include <jxl/memory_manager.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lib/extras/codec.h"
@@ -236,8 +238,10 @@ int main(int argc, char** argv) {
     if (line.empty()) continue;
     if (line == "quit") break;
     // "BA <path>" requests Butteraugli as well (used for final validation only).
-    bool want_ba = false;
+    // "BO <path>": only Butteraugli, for a file whose score is already known (score printed as -1).
+    bool want_ba = false, only_ba = false;
     if (line.rfind("BA ", 0) == 0) { want_ba = true; line = line.substr(3); }
+    else if (line.rfind("BO ", 0) == 0) { want_ba = only_ba = true; line = line.substr(3); }
     auto t0 = std::chrono::steady_clock::now();
     CodecInOut cand{mm};
     if (!Load(line, &cand)) { printf("ERR cannot decode candidate\n"); fflush(stdout); continue; }
@@ -273,23 +277,44 @@ int main(int argc, char** argv) {
         const bool g0 = R->IsGray(), g1 = cand.Main().IsGray();
         rgbMeta0.color_encoding = jxl::ColorEncoding::LinearSRGB(g0);
         rgbMeta1.color_encoding = jxl::ColorEncoding::LinearSRGB(g1);
-        for (const Rect& r : PickCrops(refW, refH, kTile, hf0, hf1)) {
-          if (r.w < 8 || r.h < 8) continue;
-          auto a0 = Crop(*R, &meta0, r.x, r.y, r.w, r.h);
-          auto a1 = Crop(cand.Main(), &meta1, r.x, r.y, r.w, r.h);
-          if (!a0 || !a1) continue;
-          ImageBundle s0(mm, &rgbMeta0), s1(mm, &rgbMeta1);
-          const ImageBundle *l0 = nullptr, *l1 = nullptr;
-          if (!jxl::TransformIfNeeded(*a0, jxl::ColorEncoding::LinearSRGB(g0), cms, nullptr, &s0, &l0) ||
-              !jxl::TransformIfNeeded(*a1, jxl::ColorEncoding::LinearSRGB(g1), cms, nullptr, &s1, &l1)) continue;
-          jxl::JxlButteraugliComparator comp(params, cms);
-          ImageF diffmap; float score = -1.f;
-          if (!comp.SetReferenceImage(*l0) || !comp.CompareWith(*l1, &diffmap, &score)) continue;
-          double p3 = jxl::ComputeDistanceP(diffmap, params, 3.0);
-          if (std::isfinite(score) && score > ba) { ba = score; wx = r.x; wy = r.y; }
-          if (std::isfinite(p3)) ba3 = std::max(ba3, p3);
+        const std::vector<Rect> crops = PickCrops(refW, refH, kTile, hf0, hf1);
+        std::vector<float> maxOf(crops.size(), -1.f);
+        std::vector<double> normOf(crops.size(), -1.0);
+        std::atomic<size_t> next{0};
+        const auto work = [&] {
+          for (size_t k; (k = next++) < crops.size();) {
+            const Rect& r = crops[k];
+            if (r.w < 8 || r.h < 8) continue;
+            auto a0 = Crop(*R, &meta0, r.x, r.y, r.w, r.h);
+            auto a1 = Crop(cand.Main(), &meta1, r.x, r.y, r.w, r.h);
+            if (!a0 || !a1) continue;
+            ImageBundle s0(mm, &rgbMeta0), s1(mm, &rgbMeta1);
+            const ImageBundle *l0 = nullptr, *l1 = nullptr;
+            if (!jxl::TransformIfNeeded(*a0, jxl::ColorEncoding::LinearSRGB(g0), cms, nullptr, &s0, &l0) ||
+                !jxl::TransformIfNeeded(*a1, jxl::ColorEncoding::LinearSRGB(g1), cms, nullptr, &s1, &l1)) continue;
+            jxl::JxlButteraugliComparator comp(params, cms);
+            ImageF diffmap; float score = -1.f;
+            if (!comp.SetReferenceImage(*l0) || !comp.CompareWith(*l1, &diffmap, &score)) continue;
+            maxOf[k] = score;
+            normOf[k] = jxl::ComputeDistanceP(diffmap, params, 3.0);
+          }
+        };
+        // One crop per worker; the caller has reserved `threads` CPU slots for this process anyway.
+        std::vector<std::thread> pool;
+        for (int t = 1; t < threads && size_t(t) < crops.size(); ++t) pool.emplace_back(work);
+        work();
+        for (auto& t : pool) t.join();
+        for (size_t k = 0; k < crops.size(); ++k) {
+          if (std::isfinite(maxOf[k]) && maxOf[k] > ba) { ba = maxOf[k]; wx = crops[k].x; wy = crops[k].y; }
+          if (std::isfinite(normOf[k])) ba3 = std::max(ba3, normOf[k]);
         }
       }
+    }
+    if (only_ba) {
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      printf("OK -1 %.6f %.6f %.4f %.4f %.1f %zu %zu\n", ba, ba3, p10, lowfrac, ms, wx, wy);
+      fflush(stdout);
+      continue;
     }
     // SSIMULACRA2 (worst of dark/bright blend for alpha images, like the CLI)
     double s2;

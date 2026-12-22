@@ -81,7 +81,10 @@ async function runCli(argv) {
   process.env.PIXELPRESS_JOURNAL = path.join(app.getPath('userData'), `cli-journal-${process.pid}.log`); // per-process CLI journal, recovered on GUI startup if crashed
   const files = await expandPaths(c.paths);
   if (!files.length) { console.log('No supported images found (JPEG, HEIC, PNG, WebP, TIFF).'); return 0; }
-  if (c.outRoot) await fsp.mkdir(c.outRoot, { recursive: true });
+  if (c.outRoot) {
+    try { await fsp.mkdir(c.outRoot, { recursive: true }); }
+    catch (e) { console.log(`Error: cannot use ${c.outRoot} as output folder (${e.code === 'EEXIST' || e.code === 'ENOTDIR' ? 'it is a file' : e.code || e.message})`); return 2; }
+  }
   const mb = (n) => (n / 1048576).toFixed(2) + ' MB';
   const rows = new Array(files.length); let done = 0;
   const t0 = Date.now();

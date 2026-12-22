@@ -24,10 +24,11 @@ function child() {
   const hit = (what) => { if (crash === what && ++count === at) die(); };
   // fault injection: kill the process right before / after the step under test
   const fsp = fs.promises, oRename = fsp.rename, oStat = fsp.stat, oRenameSync = fs.renameSync;
+  let lockedPart = null; // a file that stays locked
   let justPlaced = null; // the new file has just been renamed into place: the next look at it is the undo entry
   fsp.rename = async (a, b) => {
     const part = String(a).endsWith('.pixelpress-part');
-    if (part) { hit('before-place'); if (renameFails > 0 && --renameFails === 0) { const e = new Error('EBUSY: file is locked'); e.code = 'EBUSY'; throw e; } }
+    if (part) { hit('before-place'); if (renameFails > 0 && --renameFails === 0) lockedPart = String(a); if (String(a) === lockedPart) { const e = new Error('EBUSY: file is locked'); e.code = 'EBUSY'; throw e; } } // stays locked: the app retries for a while
     const r = await oRename(a, b);
     if (String(b).includes('PixelPress originals')) hit('after-backup');
     if (part) justPlaced = String(b); return r;

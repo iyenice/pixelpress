@@ -168,9 +168,9 @@ class Scorer {
         entry.rej(new Error('quality checker timed out'));
       }, timeoutMs);
       this.queue.push(entry);
-      this.proc.stdin.write((withBa ? 'BA ' : '') + file + '\n');
+      this.proc.stdin.write((withBa === 'only' ? 'BO ' : withBa ? 'BA ' : '') + file + '\n'); // BO: Butteraugli without the score
     }));
-    recordProfile(withBa ? 'score+ba' : 'score', Date.now() - t0);
+    recordProfile(withBa === 'only' ? 'ba' : withBa ? 'score+ba' : 'score', Date.now() - t0);
     const m = line.split(/\s+/);
     if (m[0] !== 'OK') throw new Error('quality check failed: ' + line);
     return { s2: +m[1], ba: +m[2], ba3: +m[3], grain: +m[4], grainLow: +m[5] };
@@ -799,7 +799,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         const enc = ENCODERS[winner.key];
         if (!enc) break;
         let q;
-        try { q = await scoreCandidate(ctx, enc, winner.file, true); } catch { break; }
+        try { q = await scoreCandidate(ctx, enc, winner.file, 'only'); } catch { break; } // only Butteraugli: its score is known
         winner.ba = q.ba; winner.ba3 = q.ba3;
         if (q.ba < 0 || q.ba <= ctx.gates.baMax) break;
         winner.rejected = true;

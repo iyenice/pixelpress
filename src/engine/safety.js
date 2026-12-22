@@ -83,6 +83,27 @@ async function expandPaths(paths) {
   return files;
 }
 
+/** Windows refuses to rename or delete a file while a virus scanner, the search index or a sync program has
+ *  it open, usually for a fraction of a second: try again for about 2.5 seconds before giving up. */
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function renameSoon(from, to) {
+  for (let i = 0; ; i++) {
+    try { return await fsp.rename(from, to); }
+    catch (e) { if (!BUSY.has(e.code) || i >= 7) throw e; await pause(40 * 2 ** Math.min(i, 4)); }
+  }
+}
+const noBin = new Set(); // drives without a Recycle Bin (network drives): no second try there
+async function toRecycleBin(p) {
+  const root = path.parse(path.resolve(p)).root;
+  try { return await shell.trashItem(p); }
+  catch (e) {
+    if (noBin.has(root) || !fs.existsSync(p)) throw e;
+    await pause(300);
+    try { return await shell.trashItem(p); } catch (e2) { noBin.add(root); throw e2; }
+  }
+}
+
 const reservedNames = new Set(); // output paths picked by a worker but not written yet
 const taken = (p) => fs.existsSync(p) || fs.existsSync(p + '.pixelpress-part') || reservedNames.has(p.toLowerCase());
 
@@ -356,7 +377,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
       }
     }
     if (opts.outputMode === 'overwrite') {
-      try { await shell.trashItem(src); } catch (e) {
+      try { await toRecycleBin(src); } catch (e) {
         // No Recycle Bin here (network drive, NAS): keep the original in a folder next to it.
         let bPath = null;
         try {
@@ -364,7 +385,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
           await fsp.mkdir(bdir, { recursive: true });
           bPath = await uniquePath(path.join(bdir, path.basename(src)));
           if (!standalone) journalLog({ ev: 'backup', src, backup: bPath }); // before the move: recovery and Undo know where it went
-          await fsp.rename(src, bPath);
+          await renameSoon(src, bPath);
           placed.backup = bPath;
         } catch (e2) { await fsp.rm(part, { force: true }).catch(() => {}); throw new Error('could not move the original aside (no Recycle Bin, no write access) - original untouched'); }
         finally { if (bPath) reservedNames.delete(bPath.toLowerCase()); }
@@ -372,7 +393,7 @@ async function placeOutput(finalTmp, dest, src, opts, srcStat, { standalone = fa
       movedOriginal = true;
       if (!standalone) journalLog({ ev: 'trashed', src, backup: placed.backup || null });
     }
-    try { await fsp.rename(part, dest); } catch (e) {
+    try { await renameSoon(part, dest); } catch (e) {
       if (movedOriginal) {
         journalKeep = true; // keep the journal: the next start puts the verified copy in place and records it for Undo
         const where = placed.backup ? `"${placed.backup}"` : 'the Recycle Bin';
@@ -401,7 +422,7 @@ async function copyKeptOriginal(src, outExt, opts, outRoot) {
   const part = dest + '.pixelpress-copy';
   journalLog({ ev: 'part', src, dest, part, overwrite: false });
   // copied under a temporary name and renamed: a crash never leaves a cut-off copy under the real name
-  try { await fsp.copyFile(src, part); await fsp.rename(part, dest); }
+  try { await fsp.copyFile(src, part); await renameSoon(part, dest); }
   catch (e) { await fsp.rm(part, { force: true }).catch(() => {}); throw e; }
   finally { reservedNames.delete(dest.toLowerCase()); }
   await applyDates(dest, srcStat, opts);
@@ -516,13 +537,13 @@ async function undoLastBatch() {
       const aside = e.dest + '.pixelpress-undo';
       const hadDest = fs.existsSync(e.dest);
       if (hadDest && fs.statSync(e.dest).size !== e.outSize) throw new Error('file was changed after the batch - left as it is');
-      if (hadDest) await fsp.rename(e.dest, aside);
+      if (hadDest) await renameSoon(e.dest, aside);
       try {
         if (fs.existsSync(e.src)) throw new Error('another file now has the original name');
-        await fsp.rename(from, e.src);
+        await renameSoon(from, e.src);
         if (fs.statSync(e.src).size !== e.srcSize) { await fsp.rename(e.src, from); throw new Error('restored file has the wrong size'); }
       } catch (err) {
-        if (hadDest && !fs.existsSync(e.dest)) await fsp.rename(aside, e.dest).catch(() => {}); // put the optimized file back
+        if (hadDest && !fs.existsSync(e.dest)) await renameSoon(aside, e.dest).catch(() => {}); // put the optimized file back
         throw err;
       }
       if (info) await fsp.rm(info.i, { force: true });
