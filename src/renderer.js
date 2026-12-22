@@ -4,6 +4,7 @@ const API = window.api;
 
 let files = [];          // { path, size, status, result }
 let running = false;
+let scanning = false;      // a folder is being read
 let outRoot = null;
 
 // ---------------- settings ----------------
@@ -408,6 +409,12 @@ function setH(el, k, v) { if (lastPaint.get(k) === v && el.isConnected !== false
 // Row HTML last written to the table, so unchanged rows are never touched. Replacing rows that did
 // not change (and re-laying out the whole table for each progress event) made long lists flicker.
 let rowCache = [];
+const ROW_GROUP = 100;
+function groupRows(html) {
+  let out = '';
+  for (let i = 0; i < html.length; i += ROW_GROUP) out += `<tbody style="--n:${Math.min(ROW_GROUP, html.length - i)}">${html.slice(i, i + ROW_GROUP).join('')}</tbody>`;
+  return out;
+}
 const dirtyRows = new Set();
 let rowFlush = 0;
 function render() {
@@ -419,14 +426,14 @@ function render() {
   if (trs.length === html.length && rowCache.length === html.length && html.length) {
     for (let i = 0; i < html.length; i++) if (html[i] !== rowCache[i] && trs[i]) trs[i].outerHTML = html[i];
   } else {
-    tb.innerHTML = html.join('');
+    tb.innerHTML = groupRows(html);
   }
   rowCache = html;
   dirtyRows.clear();
-  $('start').disabled = !has || running || single.busy;
-  $('clear').disabled = running;
-  $('addFiles').disabled = running;
-  $('addFolder').disabled = running;
+  $('start').disabled = !has || running || scanning || single.busy;
+  $('clear').disabled = running || scanning;
+  $('addFiles').disabled = running || scanning;
+  $('addFolder').disabled = running || scanning;
   syncSingleButtons();
   stats();
 }
@@ -523,8 +530,17 @@ function showDetail(f, anchor) {
 document.addEventListener('mousedown', (e) => { if (!e.target.closest('#detail') && !e.target.closest('[data-a="detail"]')) hideDetail(); });
 
 // ---------------- input ----------------
-$('addFiles').onclick = async () => { if (!running) { try { addFiles(await API.pickFiles()); } catch {} } };
-$('addFolder').onclick = async () => { if (!running) { try { addFiles(await API.pickFolderInput()); } catch {} } };
+// Reading a big folder or a network drive takes a while: say so, and hold Optimize until the photos are in the list.
+async function readList(get) {
+  if (running || scanning) return;
+  scanning = true; $('addFolder').textContent = 'Reading\u2026'; render();
+  let list = null;
+  try { list = await get(); } catch {} finally { scanning = false; $('addFolder').textContent = 'Add folder'; render(); }
+  if (Array.isArray(list) && !list.length) alert('No photos found there. PixelPress reads JPEG, HEIC, PNG, WebP and TIFF.');
+  addFiles(list);
+}
+$('addFiles').onclick = () => readList(() => API.pickFiles());
+$('addFolder').onclick = () => readList(() => API.pickFolderInput());
 $('clear').onclick = () => { if (!running) { hideDetail(); files = []; batch = null; render(); } };
 
 function dropZone(el, onPaths) {
@@ -541,7 +557,7 @@ function dropZone(el, onPaths) {
     }
   });
 }
-dropZone($('batchView'), async (paths) => { if (!running) addFiles(await API.expand(paths)); });
+dropZone($('batchView'), (paths) => readList(() => API.expand(paths)));
 document.addEventListener('dragover', (e) => e.preventDefault());
 document.addEventListener('drop', (e) => e.preventDefault());
 
@@ -701,7 +717,7 @@ function finishBatch(undoable) {
 
 // ---------------- run ----------------
 $('start').onclick = async () => {
-  if (running || single.busy) return;
+  if (running || scanning || single.busy) return;
   const todo = files.map((f, i) => ({ f, i })).filter(({ f }) => f.status !== 'done');
   if (!todo.length) return;
   const anyFmt = Object.values(S.formats).some(Boolean);
@@ -722,7 +738,7 @@ $('start').onclick = async () => {
   paintStats();
   let batchRes = null;
   try {
-    batchRes = await API.compress({ files: todo.map(({ f }) => ({ path: f.path, size: f.size, rel: f.rel || '' })), opts, outRoot, bid: curBid });
+    batchRes = await API.compress({ files: todo.map(({ f }) => ({ path: f.path, size: f.size, rel: f.rel || '', root: f.root || '' })), opts, outRoot, bid: curBid });
   } catch (e) {
     alert('Optimization failed: ' + String((e && e.message) || e));
   } finally {
@@ -1004,7 +1020,7 @@ async function singleAnalyze() {
     res = { ok: false, id: single.id, error: String((e && e.message) || e) };
   } finally {
     single.busy = false; $('sBusy').hidden = true;
-    $('start').disabled = !files.length || running;
+    $('start').disabled = !files.length || running || scanning;
   }
   single.id = res ? res.id : single.id;
   single.res = res || { ok: false, error: 'Analysis failed.' };
@@ -1117,7 +1133,7 @@ async function singleSave(mode) {
   }
   if (!r || r.cancelled) return;
   if (!r.ok) { alert(r.error || 'Could not save file.'); return; }
-  if (mode === 'auto' && S.outputMode === 'overwrite') { single.replaced = true; syncSingleButtons(); }
+  if (r.replaced || (mode === 'auto' && S.outputMode === 'overwrite')) { single.replaced = true; syncSingleButtons(); }
   const c = single.res && single.res.candidates && single.res.candidates.find((x) => x.key === single.sel);
   if (c && single.file && Number.isFinite(c.size)) {
     allTime.images += 1; allTime.before += single.file.size; allTime.after += c.size; saveAll(); paintStats();

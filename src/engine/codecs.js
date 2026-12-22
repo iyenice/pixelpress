@@ -570,6 +570,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     if (kind === 'heic') {
       const hm = heic.heifMetadata(head);
       if (hm.wideColour) throw asIs('This HEIC uses wide-gamut or HDR colours without a colour profile - a JPEG would show them wrongly, so it is not converted');
+      if (hm.hdrLayer) note('The HDR brightness layer of this HEIC is not carried over - the JPEG looks like the normal (non-HDR) photo');
       await memGuard(hm.dims || imageDims(head), hm.bits > 8 ? 8 : 4);
     }
     else if (kind === 'webp') await memGuard(foreignDims(head), 4);

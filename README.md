@@ -13,7 +13,7 @@ A photo compressor for Windows. It makes JPEG, HEIC, WebP and TIFF photos from p
 - **Safe replacing:** in "Replace originals" mode the new file is written, verified and compared before the original goes to the Recycle Bin. "Undo last batch" puts everything back.
 - **Refuses damaged input:** truncated or corrupt JPEGs are left untouched with a clear message; CMYK print files are never converted. A TIFF or HEIC that cannot be converted faithfully (unsupported compression, separate colour planes, HDR colours without a profile) is left alone; in "Replace originals" mode so is a file that holds several pictures.
 - **Resize and metadata control:** optional resize (long edge, width, height, percent, megapixels; never enlarges), and a choice to keep all metadata, remove only the location, or remove everything except the colour profile. Settings can be saved as named presets.
-- **Inputs:** JPEG, HEIC, PNG, WebP and TIFF.
+- **Inputs:** JPEG, HEIC, PNG, WebP and TIFF. When a folder or drive is added, recycle bins and the thumbnail and snapshot folders of NAS systems are not searched.
 - **Portable:** settings, presets, log, undo record and work files stay in a `data` folder next to `PixelPress.exe`; nothing is written to AppData or the Windows temp folder.
 - **Command line:** `pixelpress.cmd <files or folders> [--out folder | --replace] [--speed instant|fast|balanced|max] [--quality 60-95] [--pack auto|smallest|faster|fastest] [--resize long:2048] [--metadata all|no-location|none] [--jobs n] [--report file.csv]`.
 
@@ -57,7 +57,7 @@ All build and packaging scripts default to repo-relative paths (staging under `o
 ## Tests
 
 ```
-npm test                         # standalone suites; without the encoders (CI) crash_recovery and the whole-batch parts of inputs, stop_offload and deep_audit are skipped and say so
+npm test                         # standalone suites; without the encoders (CI) crash_recovery and the whole-batch parts of inputs, stop_offload, deep_audit and files_and_places are skipped and say so
 npm run lint:syntax              # syntax-check JS files across src/ (incl. src/engine/), tests/, and build/
 node tests/audit_fixes_test.js   # standalone audit regression tests
 node tests/run_tests.js          # full corpus regression suite
@@ -65,6 +65,7 @@ node tests/undo_cli_test.js      # undo, folder structure, command line
 node tests/win_audit_test.js     # header parsing, dates, packing, Windows specifics
 node tests/inputs_test.js        # resize, metadata options, WebP and TIFF input
 node tests/deep_audit_test.js    # TIFF/HEIC/PNG fidelity, location removal, changed originals (22 Dec 2026 audit)
+node tests/files_and_places_test.js  # which files are taken, drone locations, disconnected drives, Save as
 node tests/portable_test.js      # everything stays in the data folder next to the exe
 node tests/stress_test.js <dir>  # stop mid-batch, full disk, name clashes, odd names (needs 12+ JPEGs)
 ```
@@ -77,7 +78,7 @@ The sample photos the regression suite uses are not included (some are personal,
 
 Version 1.0.0 (15 Dec 2026) is the first public release. Known limits:
 
-- HEIC → JPEG does not keep the HDR gain map.
+- HEIC → JPEG does not keep the HDR gain map; the result says so when the photo had one.
 - Damage inside a HEIC picture that its decoder does not report cannot be detected (cut-off files are refused).
 - TIFF: Zstandard, LZMA, WebP and JPEG 2000 compression, separate colour planes, 4-bit gray and BigTIFF are not read; such files are left untouched.
 - Balanced and Maximum: the Butteraugli check skips up to 511 px at the right and bottom edge.

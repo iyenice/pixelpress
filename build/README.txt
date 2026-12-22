@@ -89,7 +89,7 @@ Command line
   2 = wrong arguments.
 
 Known limits
-- HEIC to JPEG does not keep the HDR layer.
+- HEIC to JPEG does not keep the HDR layer (the result says so when the photo had one).
 - Damage inside a HEIC picture that its decoder does not report cannot be detected.
 - Balanced and Maximum: the Butteraugli check skips up to 511 px at the right and bottom edge.
 - Undo covers the last batch only; Single image saves are not recorded.

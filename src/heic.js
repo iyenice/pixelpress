@@ -61,7 +61,7 @@ function readUIntN(buf, off, n, end = buf.length) {
 
 /** Returns { icc: Buffer|null, exif: Buffer|null (TIFF header onward) } */
 function heifMetadata(buf) {
-  const res = { icc: null, exif: null, xmp: null, dims: null, bits: 8, wideColour: false };
+  const res = { icc: null, exif: null, xmp: null, dims: null, bits: 8, wideColour: false, hdrLayer: false };
   try {
     if (!buf) return res;
     if (!Buffer.isBuffer(buf)) {
@@ -72,6 +72,8 @@ function heifMetadata(buf) {
     if (!meta || meta.end - meta.body < 4) return res;
     const M = { body: meta.body + 4, end: meta.end }; // full box
     const inner = boxes(buf, M.body, M.end);
+    const metaBytes = buf.subarray(M.body, M.end); // the item table, not the pictures
+    res.hdrLayer = metaBytes.includes('aux:hdrgainmap') || metaBytes.includes('tmap');
     const get = (t) => inner.find((b) => b.type === t);
 
     // primary item

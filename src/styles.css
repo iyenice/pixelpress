@@ -60,11 +60,13 @@ select:disabled{opacity:.45;cursor:default}
 .list{display:block;width:100%;min-width:888px}
 /* Rows are laid out as independent grids with fixed column widths instead of one big table:
    a row that changes no longer makes the browser re-measure every other row, the columns can
-   never jump, and rows scrolled out of view are skipped. This removes the flicker on long lists. */
-.list thead{display:block;position:sticky;top:0;z-index:1;background:var(--bg);border-bottom:1px solid var(--line)}
-.list tbody{display:block}
+   never jump. Rows come in groups of 100 (see groupRows): the browser skips a group that is out of
+   view as one block. Checking thousands of single rows took over 100 ms for every change. */
+.list-head{position:sticky;top:0;z-index:1}
+.list thead{display:block;background:var(--bg);border-bottom:1px solid var(--line)}
+.list tbody{display:block;content-visibility:auto;contain-intrinsic-size:auto calc(var(--n)*52px)}
 .list tr{display:grid;grid-template-columns:minmax(0,1fr) 84px 84px 66px 124px 60px 132px 214px;align-items:center}
-.list tbody tr{height:52px;border-bottom:1px solid #1b1f2a;content-visibility:auto;contain-intrinsic-size:auto 52px}
+.list tbody tr{height:52px;border-bottom:1px solid #1b1f2a}
 .list th{text-align:left;font-weight:600;color:var(--muted);font-size:11px;letter-spacing:.05em;text-transform:uppercase;padding:10px 12px}
 .list td{padding:6px 12px;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .list tbody tr:hover{background:#141822}

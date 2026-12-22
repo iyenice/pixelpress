@@ -218,7 +218,8 @@ function scrubMakerPlaces(tiffIn) {
 function stripGpsXmp(xmpIn) {
   if (!xmpIn || !xmpIn.length) return { xmp: xmpIn, changed: false };
   const s = xmpIn.toString('latin1');
-  if (!/GPS|photoshop:(City|State|Country)|Iptc4xmp(Core|Ext):(Location|CountryCode)/.test(s)) return { xmp: xmpIn, changed: false };
+  // any letter case: DJI drones write drone-dji:GpsLatitude, cameras exif:GPSLatitude
+  if (!/gps|photoshop:(City|State|Country)|Iptc4xmp(Core|Ext):(Location|CountryCode)/i.test(s)) return { xmp: xmpIn, changed: false };
   const blank = (m) => ' '.repeat(m.length);
   const PLACE = '(?:photoshop:(?:City|State|Country)|Iptc4xmpCore:(?:Location|CountryCode)|Iptc4xmpExt:(?:LocationShown|LocationCreated))';
   const out = s
@@ -226,10 +227,10 @@ function stripGpsXmp(xmpIn) {
     .replace(new RegExp(`<${PLACE}(\\s[^>]*)?\\/>`, 'g'), blank)
     .replace(new RegExp(`${PLACE}\\s*=\\s*"[^"]*"`, 'g'), blank)
     .replace(new RegExp(`${PLACE}\\s*=\\s*'[^']*'`, 'g'), blank)
-    .replace(/<([A-Za-z0-9_]+:GPS[A-Za-z0-9_]*)(\s[^>]*)?>[\s\S]*?<\/\1>/g, blank)
-    .replace(/<[A-Za-z0-9_]+:GPS[A-Za-z0-9_]*(\s[^>]*)?\/>/g, blank)
-    .replace(/[A-Za-z0-9_]+:GPS[A-Za-z0-9_]*\s*=\s*"[^"]*"/g, blank)
-    .replace(/[A-Za-z0-9_]+:GPS[A-Za-z0-9_]*\s*=\s*'[^']*'/g, blank);
+    .replace(/<([\w.-]+:gps[\w.-]*)(\s[^>]*)?>[\s\S]*?<\/\1>/gi, blank)
+    .replace(/<[\w.-]+:gps[\w.-]*(\s[^>]*)?\/>/gi, blank)
+    .replace(/[\w.-]+:gps[\w.-]*\s*=\s*"[^"]*"/gi, blank)
+    .replace(/[\w.-]+:gps[\w.-]*\s*=\s*'[^']*'/gi, blank);
   return out === s ? { xmp: xmpIn, changed: false } : { xmp: Buffer.from(out, 'latin1'), changed: true };
 }
 
@@ -296,7 +297,7 @@ function exifSetDimsTiff(tiffIn, w, h) {
 const isExif = (s) => segIs(s, 0xe1, 'Exif\0');
 const isExtXmp = (s) => segIs(s, 0xe1, 'http://ns.adobe.com/xmp/extension/\0');
 // ':GPS' and not just 'GPS': the text of an embedded depth map contains those letters by chance
-const PLACE_RE = /:GPS[A-Z]|photoshop:(City|State|Country)|Iptc4xmp(Core|Ext):(Location|CountryCode)/;
+const PLACE_RE = /:gps[a-z]|photoshop:(City|State|Country)|Iptc4xmp(Core|Ext):(Location|CountryCode)/i;
 const isXmp = (s) => segIs(s, 0xe1, 'http://ns.adobe.com/xap/1.0/\0');
 const isIcc = (s) => segIs(s, 0xe2, 'ICC_PROFILE');
 const XMP_SIG = 'http://ns.adobe.com/xap/1.0/\0';

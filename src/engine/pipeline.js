@@ -1,4 +1,5 @@
 'use strict';
+const electron = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -54,6 +55,7 @@ const {
   journalStart,
   journalEnd,
   initUndoLog,
+  isEarlierOutput,
   takeUndoLog,
   placeOutput,
   copyKeptOriginal,
@@ -97,6 +99,9 @@ async function compressOneInner(listed, opts, outRootIn, onStage) {
   let srcStat;
   try { srcStat = await fsp.stat(listed.path); } catch (e) { return { ok: false, error: friendlyError(e) }; }
   const file = listed; file.size = srcStat.size; // reports and savings use the real size too
+  if (isEarlierOutput(file, opts, outRootIn)) {
+    return { ok: true, dest: file.path, newSize: file.size, keptOriginal: true, winner: null, candidates: [], errors: ['Already in the output folder (result of an earlier run) - left as it is'] };
+  }
   const outRoot = outDirFor(outRootIn, file, opts);
   const src = file.path;
   let tmp = null;
@@ -294,10 +299,14 @@ async function runBatchNow(files, opts, outRoot, send) {
       send(results[idx]);
     }
   }
+  // A long batch must not be cut off by the PC going to sleep (the screen may still turn off).
+  const psb = electron.powerSaveBlocker; let awake = null;
+  try { if (psb) awake = psb.start('prevent-app-suspension'); } catch {}
   let entries = [];
   try { await Promise.all(Array.from({ length: workers }, worker)); }
   finally {
     batchRunning = false; setStopping(false);
+    try { if (awake != null) psb.stop(awake); } catch {}
     // Also when something unexpected stopped the batch: dates set, journal closed, and every
     // file already changed stays undoable.
     await flushDates().catch(() => {}); clearDateQueue();

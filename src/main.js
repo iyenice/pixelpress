@@ -73,6 +73,7 @@ else if (!process.env.PIXELPRESS_TEST) app.whenReady().then(() => {
       (r.finished ? ` ${r.finished} half-finished file(s) were completed.` : '') +
       (r.removed ? ` ${r.removed} unfinished temporary file(s) were removed; their originals are untouched.` : '') +
       (r.stuck ? ` ${r.stuck} finished file(s) could not be put in place yet (file in use?); PixelPress will try again at the next start - the originals are in the Recycle Bin.` : '') +
+      (r.offline ? ` ${r.offline} photo(s) are on a drive that is not connected; connect it and start PixelPress again.` : '') +
       ' Photos not listed as finished were not changed.' +
       (r.undoable ? ` The ${r.undoable} change(s) it made can be reversed with Undo last batch.` : '');
     dialog.showMessageBox(win, { type: 'info', title: 'PixelPress', message: 'Previous batch interrupted', detail: msg });
@@ -114,13 +115,13 @@ const E2E = process.env.PIXELPRESS_E2E ? JSON.parse(process.env.PIXELPRESS_E2E) 
 ipcMain.handle('pick-files', async () => {
   if (E2E) return safety.expandPaths(E2E.files || []);
   const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'jfif', 'heic', 'heif', 'png', 'webp', 'tif', 'tiff'] }] });
-  return r.canceled ? [] : safety.expandPaths(r.filePaths);
+  return r.canceled ? null : safety.expandPaths(r.filePaths);
 });
 
 ipcMain.handle('pick-folder-input', async () => {
   if (E2E) return safety.expandPaths(E2E.folders || []);
   const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'multiSelections'] });
-  return r.canceled ? [] : safety.expandPaths(r.filePaths);
+  return r.canceled ? null : safety.expandPaths(r.filePaths);
 });
 
 ipcMain.handle('pick-output', async () => {
@@ -198,6 +199,8 @@ ipcMain.handle('save-candidate', async (_e, { id, key, mode, opts, outRoot }) =>
     });
     if (r.canceled) return { ok: false, cancelled: true };
     dest = r.filePath;
+    // Saved over the photo itself: the same as replacing it, so the original goes to the Recycle Bin.
+    if (runtime.pathKey(dest) === runtime.pathKey(s.src)) mode = 'replace';
   } else {
     const sameExt = (c.ext === '.jpg' && /\.jpe?g$/i.test(s.src)) || (c.ext === '.png' && /\.png$/i.test(s.src));
     dest = await safety.destinationFor(s.src, sameExt ? path.extname(s.src) : c.ext, opts, outRoot);
@@ -207,9 +210,9 @@ ipcMain.handle('save-candidate', async (_e, { id, key, mode, opts, outRoot }) =>
     const f = path.join(s.tmp, c.file);
     await safety.verifyOutput(f, c.ext === '.jpg' ? s.dims : null);
     const st = s.stat || await fsp.stat(s.src); // the file that was analyzed: a newer version is not replaced
-    await safety.placeOutput(f, dest, s.src, mode === 'saveas' ? { ...opts, outputMode: 'saveas' } : opts, st, { standalone: true, releaseReserved: reservedByMe });
+    await safety.placeOutput(f, dest, s.src, mode === 'saveas' ? { ...opts, outputMode: 'saveas' } : mode === 'replace' ? { ...opts, outputMode: 'overwrite' } : opts, st, { standalone: true, releaseReserved: reservedByMe });
   } catch (e) { if (reservedByMe) safety.releaseReservedPath(dest); return { ok: false, error: runtime.friendlyError(e) }; }
-  return { ok: true, dest };
+  return { ok: true, dest, replaced: runtime.pathKey(dest) === runtime.pathKey(s.src) };
 });
 
 ipcMain.handle('drop-session', (_e, id) => dropSession(id));

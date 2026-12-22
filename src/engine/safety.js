@@ -20,6 +20,26 @@ const zlib = require('zlib');
 
 // ---------------------------------------------------------------- file discovery & destinations
 const BACKUP_DIR = 'PixelPress originals';
+// Folders that hold no photos of the user: deleted files and the thumbnails or snapshots that Windows,
+// macOS and NAS systems keep. Adding a whole drive or share must not compress what is in them.
+const SYSTEM_DIRS = new Set(['$recycle.bin', 'recycler', 'system volume information', '#recycle', '#snapshot', '@eadir', '@recycle', '@recently-snapshot', '.@__thumb', '.trashes', '.spotlight-v100', '.fseventsd']);
+
+/** Is `p` inside the folder `dir`? */
+function isInside(p, dir) {
+  const r = path.relative(pathKey(dir), pathKey(p));
+  return !!r && r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r);
+}
+/** A photo in the chosen output folder, when that folder lies inside the folder that was added: it came
+ *  from an earlier run. Taking it as a new photo would write a copy of the copy on every run. */
+function isEarlierOutput(file, opts, outRoot) {
+  return !!(outRoot && opts.outputMode === 'folder' && file.root && isInside(outRoot, file.root) && isInside(file.path, outRoot));
+}
+/** Tells whether the drive or network share of a path is connected: what is missing on one that is not
+ *  connected is not deleted. Each drive is asked once per use (a share that is off answers slowly). */
+function driveCheck() {
+  const seen = new Map();
+  return (p) => { const r = path.parse(path.resolve(p)).root; if (!seen.has(r)) seen.set(r, fs.existsSync(r)); return seen.get(r); };
+}
 
 async function expandPaths(paths) {
   const files = [];
@@ -30,12 +50,15 @@ async function expandPaths(paths) {
     if (!st) return;
     if (st.isDirectory()) {
       const name = path.basename(p).toLowerCase();
-      if (name === BACKUP_DIR.toLowerCase() || (!top && name === 'compressed')) return; // our own output / backup folders
+      if (name === BACKUP_DIR.toLowerCase() || (!top && (name === 'compressed' || SYSTEM_DIRS.has(name)))) return; // our own output / backup folders, system folders
       const real = pathKey(await fsp.realpath(p).catch(() => p));
       if (seenDirs.has(real)) return;
       seenDirs.add(real);
       let entries;
-      try { entries = await fsp.readdir(p); } catch { return; }
+      try { entries = await fsp.readdir(p, { withFileTypes: true }); } catch { return; }
+      // Only photos and folders are looked at further (a camera folder is often half RAW files and
+      // videos); "._name" files are macOS side files, not pictures.
+      entries = entries.filter((e) => !(e.isFile() && (e.name.startsWith('._') || !INPUT_EXT.has(path.extname(e.name).toLowerCase())))).map((e) => e.name);
       // Sizes are read 32 at a time (a network drive answers each request slowly); order is kept.
       for (let i = 0; i < entries.length; i += 32) {
         const part = entries.slice(i, i + 32).map((e) => path.join(p, e));
@@ -48,7 +71,7 @@ async function expandPaths(paths) {
       seenFiles.add(fk);
       // rel: sub-path below the dropped folder (incl. its own name), used to mirror the folder
       // tree inside a chosen output folder. Files dropped directly have none.
-      files.push({ path: p, size: st.size, rel: root ? path.relative(path.dirname(root), path.dirname(p)) : '' });
+      files.push({ path: p, size: st.size, rel: root ? path.relative(path.dirname(root), path.dirname(p)) : '', root: root || '' });
     }
   }
   let root = null;
@@ -244,9 +267,13 @@ function recoverOneJournal(p) {
   const done = new Set(lines.filter((l) => l.ev === 'done').map((l) => l.src));
   const trashedEv = new Map(lines.filter((l) => l.ev === 'trashed').map((l) => [l.src, l]));
   const backupOf = new Map(lines.filter((l) => l.ev === 'backup' && l.backup).map((l) => [l.src, l.backup]));
-  let finished = 0, removed = 0, stuck = 0;
+  let finished = 0, removed = 0, stuck = 0, offline = 0;
+  // A drive or share that is not connected now: its files are not gone, so this record must stay until
+  // it is back (at most 30 days - it may never come back).
+  const driveReady = driveCheck(), waits = Date.now() - (start.t || 0) < 30 * 86400000;
   const finishedSrc = new Set();
   for (const l of lines.filter((x) => x.ev === 'part' && !done.has(x.src))) {
+    if (waits && !driveReady(l.dest)) { offline++; continue; }
     if (!fs.existsSync(l.part)) continue;
     try {
       // the original is already in the Recycle Bin / backup folder: the verified copy takes its place
@@ -271,8 +298,8 @@ function recoverOneJournal(p) {
     undoSaved = saveUndo({ when: start.t || Date.now(), mode: entries.some((e) => e.kind === 'replace') ? 'overwrite' : (start.mode || 'folder'), entries, recovered: true });
   }
   // the journal goes only once its undo record is safely written
-  if (!stuck && (!entries.length || undoSaved)) try { fs.rmSync(p, { force: true }); } catch {}
-  return { total, done: done.size, finished, removed, stuck, undoable: entries.length };
+  if (!stuck && !offline && (!entries.length || undoSaved)) try { fs.rmSync(p, { force: true }); } catch {}
+  return { total, done: done.size, finished, removed, stuck, offline, undoable: entries.length };
 }
 
 /** Returns a short report of an interrupted batch (GUI or stale CLI), or null. */
@@ -297,7 +324,7 @@ function journalRecover() {
     const r = recoverOneJournal(p);
     if (!r) continue;
     if (!agg) agg = r;
-    else { agg.total += r.total; agg.done += r.done; agg.finished += r.finished; agg.removed += r.removed; agg.stuck = (agg.stuck || 0) + (r.stuck || 0); if (r.undoable) agg.undoable = r.undoable; } // the last record written is the one Undo uses
+    else { agg.total += r.total; agg.done += r.done; agg.finished += r.finished; agg.removed += r.removed; agg.stuck = (agg.stuck || 0) + (r.stuck || 0); agg.offline = (agg.offline || 0) + (r.offline || 0); if (r.undoable) agg.undoable = r.undoable; } // the last record written is the one Undo uses
   }
   return agg;
 }
@@ -485,12 +512,13 @@ function recycleFind(src, afterMs, size) {
 async function undoLastBatch() {
   const m = loadUndo();
   if (!m || !m.entries || !m.entries.length) return { ok: false, error: 'Nothing to undo' };
-  const res = { restored: 0, removed: 0, failed: [] };
+  const res = { restored: 0, removed: 0, failed: [] }, driveReady = driveCheck();
   const left = [];
   const inBin = m.entries.filter((e) => e.kind === 'replace' && !(e.backup && fs.existsSync(e.backup))).map((e) => e.src);
   const index = inBin.length ? await recycleIndex(inBin, m.when) : new Map();
   for (const e of m.entries.slice().reverse()) {
     try {
+      if (!driveReady(e.dest)) throw new Error('its drive is not connected - connect it and use Undo again');
       if (e.kind === 'output') {
         // Our own output next to an untouched original: remove it (only if it is still our file).
         if (fs.existsSync(e.dest)) {
@@ -547,6 +575,8 @@ function serializeSrc(srcPath, fn) {
 module.exports = {
   BACKUP_DIR,
   expandPaths,
+  isInside,
+  isEarlierOutput,
   uniquePath,
   releaseReservedPath,
   clearReservedPaths,
