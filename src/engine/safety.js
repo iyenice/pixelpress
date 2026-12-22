@@ -487,26 +487,6 @@ function indexFind(index, src, size) {
   return best;
 }
 
-function recycleFind(src, afterMs, size) {
-  const root = process.env.PIXELPRESS_RECYCLE || path.join(path.parse(src).root, '$Recycle.Bin');
-  let best = null;
-  let sids = []; try { sids = fs.readdirSync(root); } catch { return null; }
-  for (const sid of sids) {
-    const dir = path.join(root, sid);
-    let names = []; try { names = fs.readdirSync(dir); } catch { continue; } // other users' bins are not readable
-    for (const n of names) {
-      if (!/^\$I/i.test(n)) continue;
-      let info = null; try { info = parseRecycleInfo(fs.readFileSync(path.join(dir, n))); } catch {}
-      if (!info || info.path.toLowerCase() !== src.toLowerCase() || info.when < afterMs - 60000) continue;
-      const r = path.join(dir, '$R' + n.slice(2));
-      if (!fs.existsSync(r)) continue;
-      if (size != null && info.size !== size) continue;
-      if (!best || info.when > best.when) best = { i: path.join(dir, n), r, when: info.when };
-    }
-  }
-  return best;
-}
-
 /** Put everything back as it was before the last batch. Each step is checked; a photo that
  *  can't be restored keeps its optimized file and is reported, never lost. */
 async function undoLastBatch() {
@@ -575,10 +555,8 @@ function serializeSrc(srcPath, fn) {
 module.exports = {
   BACKUP_DIR,
   expandPaths,
-  isInside,
-  isEarlierOutput,
-  uniquePath,
-  releaseReservedPath,
+    isEarlierOutput,
+    releaseReservedPath,
   clearReservedPaths,
   destinationFor,
   outDirFor,
@@ -595,14 +573,11 @@ module.exports = {
   journalRecover,
   initUndoLog,
   takeUndoLog,
-  undoNote,
-  placeOutput,
+    placeOutput,
   copyKeptOriginal,
   saveUndo,
-  loadUndo,
-  undoInfo,
+    undoInfo,
   parseRecycleInfo,
-  recycleFind,
   undoLastBatch,
   serializeSrc,
 };

@@ -21,7 +21,6 @@ const {
   readSource,
   sha256File,
   memGuard,
-  inProcessNeed,
 } = require('./runtime');
 const {
   HEIC_EXT,
@@ -43,6 +42,7 @@ const {
   extractApp14,
   spliceApp14,
   extractPngMeta,
+  joinIcc,
   fixContainerLengths,
   finalizeJpeg,
   pngMetaSegments,
@@ -59,7 +59,7 @@ const {
   looksLikeGraphic,
 } = require('./media');
 const {
-  WEBP_EXT, TIFF_EXT, resizeTarget, resample, metaPolicy, applyMetaPolicy, stripMpfPlaces, minimalExifTiff, exifSetDims, exifSegOf, xmpSegOf,
+  WEBP_EXT, TIFF_EXT, resizeTarget, resample, metaPolicy, applyMetaPolicy, stripMpfPlaces, minimalExifTiff, exifSetDims, exifSegOf, xmpSegOf, stripGpsTiff, scrubMakerPlaces, exifOrientation, webpWithMeta,
   rewriteJpegMeta, decodeWebp, decodeTiff, foreignDims,
 } = require('./inputs');
 
@@ -200,6 +200,25 @@ function jpegliProgLevel(opts) {
   return opts && opts.speed === 'instant' ? '1' : '2';
 }
 
+/** The camera data, XMP and colour profile this photo keeps (ctx.metaSegs: the metadata choice is already
+ *  applied), as files for the WebP, AVIF and JPEG XL encoders. They get their metadata only from here:
+ *  what they would read from the work copy depends on the format and on the program, and could still
+ *  hold a location that was to be removed. */
+async function writeSideMeta(ctx) {
+  const m = extractPngMeta(ctx.metaSegs) || {}, tiff = m.exifTiff || ctx.bigExif || null, icc = joinIcc(ctx.metaSegs);
+  ctx.side = { exifTiff: tiff, xmp: m.xmp || null, icc };
+  if (tiff) { await fsp.writeFile(path.join(ctx.tmp, 'exif.tif'), tiff); await fsp.writeFile(path.join(ctx.tmp, 'exif.bin'), Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])); }
+  if (m.xmp) await fsp.writeFile(path.join(ctx.tmp, 'xmp.xml'), m.xmp);
+}
+const avifMeta = ({ side }) => ['--ignore-exif', '--ignore-xmp', ...(side.exifTiff ? ['--exif', 'exif.bin'] : []), ...(side.xmp ? ['--xmp', 'xmp.xml'] : [])];
+const jxlMeta = ({ side }) => ['-x', side.exifTiff ? 'exif=exif.tif' : 'strip=exif', '-x', side.xmp ? 'xmp=xmp.xml' : 'strip=xmp'];
+/** cwebp on Windows passes on no metadata but the colour profile, so all of it is added here. */
+async function cwebp(ctx, args, out) {
+  const r = await run('cwebp', [...args, '-mt', '-metadata', 'none', '-quiet', ctx.inName, '-o', out], ctx.tmp), f = path.join(ctx.tmp, out);
+  if (r.code === 0 && fs.existsSync(f)) await fsp.writeFile(f, webpWithMeta(await fsp.readFile(f), ctx.side));
+  return r;
+}
+
 const ENCODERS = {
   jpegli: {
     label: 'Jpegli', ext: '.jpg', family: 'jpg', alpha: false,
@@ -246,7 +265,7 @@ const ENCODERS = {
     range: [30, 100], step: 1, int: true, slope: 0.6,
     predict: (t) => Math.round(Math.min(98, Math.max(40, 90 - (90 - t) * 1.3))),
     show: (k) => `q ${k}`,
-    encode: (ctx, k, out) => run('cwebp', ['-q', String(k), '-m', '6', '-sharp_yuv', '-mt', '-metadata', 'all', '-quiet', ctx.inName, '-o', out], ctx.tmp),
+    encode: (ctx, k, out) => cwebp(ctx, ['-q', String(k), '-m', '6', '-sharp_yuv'], out),
     decode: (ctx, file, png) => run('dwebp', [file, '-o', png], ctx.tmp),
   },
   avif: {
@@ -254,7 +273,7 @@ const ENCODERS = {
     range: [20, 99], step: 1, int: true, slope: 0.5,
     predict: (t) => Math.round(Math.min(97, Math.max(30, 86 - (90 - t) * 1.5))),
     show: (k) => `q ${k}`,
-    encode: (ctx, k, out) => run('avifenc', ['-q', String(k), '-s', String(ctx.opts.avifSpeed), '-j', 'all', ...(ctx.exifFile ? ['--exif', ctx.exifFile] : []), ctx.inName, out], ctx.tmp),
+    encode: (ctx, k, out) => run('avifenc', ['-q', String(k), '-s', String(ctx.opts.avifSpeed), '-j', 'all', ...avifMeta(ctx), ctx.inName, out], ctx.tmp),
     decode: (ctx, file, png) => run('avifdec', [file, png], ctx.tmp),
   },
   jxl: {
@@ -262,7 +281,7 @@ const ENCODERS = {
     range: [-6.0, -0.2], step: 0.03, slope: 8.0,
     predict: (t) => -Math.min(5, Math.max(0.25, 0.75 * Math.exp((90 - t) * 0.1))),
     show: (k) => `d ${(-k).toFixed(2)}`,
-    encode: (ctx, k, out) => run('cjxl', [ctx.inName, out, '-d', (-k).toFixed(3), '-e', '7', '--lossless_jpeg=0', '--quiet'], ctx.tmp),
+    encode: (ctx, k, out) => run('cjxl', [ctx.inName, out, '-d', (-k).toFixed(3), '-e', '7', '--lossless_jpeg=0', ...jxlMeta(ctx), '--quiet'], ctx.tmp),
     decode: (ctx, file, png) => run('djxl', [file, png, '--quiet'], ctx.tmp),
   },
 };
@@ -271,19 +290,25 @@ const ENCODERS = {
 const LOSSLESS = {
   png: {
     label: 'PNG (oxipng)', ext: '.png', family: 'png', forPng: true,
-    encode: (ctx, out) => {
+    encode: async (ctx, out) => {
       const raw = ctx.opts.oxipngLevel != null && Number.isFinite(+ctx.opts.oxipngLevel) ? +ctx.opts.oxipngLevel : 2;
-      return run('oxipng', ['-o', String(Math.min(6, Math.max(0, Math.round(raw)))), ...(metaPolicy(ctx.opts) === 'all' ? ['--strip', 'caBX,dSIG'] /* signatures: void once the file is rewritten */ : ['--strip', ctx.metaStripped ? 'all' : 'safe']), '--alpha', '-q', '--out', out, ctx.inName], ctx.tmp);
+      // Metadata removed: what shows the picture correctly stays (colour profile, gamma, animation), and what
+      // may stay of the camera data is put back. Otherwise only signatures go: void once the file is rewritten.
+      const clean = ctx.metaStripped || metaPolicy(ctx.opts) === 'none';
+      const r = await run('oxipng', ['-o', String(Math.min(6, Math.max(0, Math.round(raw)))), ...(clean ? ['--keep', 'display,gAMA,cHRM'] : ['--strip', 'caBX,dSIG']), '--alpha', '-q', '--out', out, ctx.inName], ctx.tmp);
+      const f = path.join(ctx.tmp, out), keep = clean && extractPngMeta(ctx.metaSegs);
+      if (keep && r.code === 0 && fs.existsSync(f)) await fsp.writeFile(f, heic.pngWithMeta(await fsp.readFile(f), keep));
+      return r;
     },
   },
   jxl: {
     label: 'JPEG XL lossless', ext: '.jxl', family: 'jxl', forPng: true, forJpeg: true,
     // For JPEG input cjxl does bit-exact, reversible JPEG recompression by default.
-    encode: (ctx, out) => run('cjxl', ctx.isJpeg ? [ctx.inName, out, '--quiet'] : [ctx.inName, out, '-d', '0', '-e', '7', '--quiet'], ctx.tmp),
+    encode: (ctx, out) => run('cjxl', ctx.isJpeg ? [ctx.inName, out, '--quiet'] : [ctx.inName, out, '-d', '0', '-e', '7', ...jxlMeta(ctx), '--quiet'], ctx.tmp),
   },
   webp: {
     label: 'WebP lossless', ext: '.webp', family: 'webp', forPng: true,
-    encode: (ctx, out) => run('cwebp', ['-lossless', '-z', '9', '-mt', '-metadata', 'all', '-quiet', ctx.inName, '-o', out], ctx.tmp),
+    encode: (ctx, out) => cwebp(ctx, ['-lossless', '-z', '9'], out),
   },
 };
 
@@ -297,68 +322,6 @@ async function scoreCandidate(ctx, enc, file, withBa = false) {
     if (d.code !== 0) throw new Error(`${enc.label}: could not decode output for scoring`);
   }
   return ctx.scorer.score(cmp, withBa);
-}
-
-// ---------------------------------------------------------------- crop proxy
-// Searching on the whole photo is slow (a 24 MP score takes seconds). A mosaic of 16 crops spread
-// evenly over the frame predicts the full-image SSIMULACRA2 score closely: measured on 30 of the
-// user's iPhone photos at d 1.6, proxy - full = +0.86 on average, sd 0.54, worst 1.1 after the offset.
-// So the search runs on the mosaic (target raised by the offset) and the full photo is encoded
-// once at the setting found; Fast/Balanced still verify that full result.
-const PROXY = { gx: 4, gy: 4, tile: 384, bias: 0.9, minMP: 8 };
-
-async function buildProxy(ctx) {
-  const d = ctx.dims;
-  if (!d || (d.w * d.h) / 1e6 < PROXY.minMP || ctx.opts.proxy === false || !(ctx.isJpeg || ctx.isHeic || ctx.rotated)) return null;
-  if (inProcessNeed(d) > os.totalmem() * 0.3 || os.freemem() < inProcessNeed(d) * 1.5) return null; // the crop check is optional: skip it
-  let pnm = ctx.ppm;
-  if (!pnm) {
-    const r = await slotted(1, () => run('djpeg', ['-outfile', 'dec.pnm', ctx.inName], ctx.tmp));
-    if (r.code !== 0) return null;
-    pnm = 'dec.pnm';
-  }
-  const img = readPnm(await fsp.readFile(path.join(ctx.tmp, pnm)));
-  if (pnm === 'dec.pnm') await fsp.rm(path.join(ctx.tmp, pnm), { force: true });
-  const { w: W, h: H, c, data } = img, T = PROXY.tile;
-  const gx = W >= H ? PROXY.gx : PROXY.gy, gy = W >= H ? PROXY.gy : PROXY.gx;
-  if (W < gx * T || H < gy * T) return null;
-  const mw = gx * T, mh = gy * T;
-  const out = Buffer.allocUnsafe(mw * mh * c);
-  for (let j = 0; j < gy; j++) {
-    const y0 = Math.max(0, Math.min(H - T, Math.round(((j + 0.5) * H) / gy - T / 2)));
-    for (let i = 0; i < gx; i++) {
-      const x0 = Math.max(0, Math.min(W - T, Math.round(((i + 0.5) * W) / gx - T / 2)));
-      for (let y = 0; y < T; y++) data.copy(out, ((j * T + y) * mw + i * T) * c, ((y0 + y) * W + x0) * c, ((y0 + y) * W + x0 + T) * c);
-    }
-  }
-  const rgba = Buffer.allocUnsafe(mw * mh * 4);
-  if (c === 1) for (let q = 0, o = 0; q < out.length; q++, o += 4) { rgba[o] = rgba[o + 1] = rgba[o + 2] = out[q]; rgba[o + 3] = 255; }
-  else for (let q = 0, o = 0; q < out.length; q += 3, o += 4) { rgba[o] = out[q]; rgba[o + 1] = out[q + 1]; rgba[o + 2] = out[q + 2]; rgba[o + 3] = 255; }
-  const iccSeg = (ctx.metaSegs || []).filter((x) => segIs(x, 0xe2, 'ICC_PROFILE'));
-  const icc = iccSeg.length ? Buffer.concat(iccSeg.slice().sort((a, b) => a.buf[16] - b.buf[16]).map((x) => x.buf.subarray(18))) : null;
-  await fsp.writeFile(path.join(ctx.tmp, 'px.png'), heic.encodePNG(mw, mh, rgba, false, icc, 0, c === 1));
-  await fsp.writeFile(path.join(ctx.tmp, 'px.ppm'), Buffer.concat([Buffer.from(`${c === 1 ? 'P5' : 'P6'}\n${mw} ${mh}\n255\n`, 'ascii'), out]));
-  const pctx = {
-    ...ctx, inName: 'px.png', ppm: 'px.ppm', isJpeg: false, mpf: null, metaSegs: iccSeg, prefix: 'px_', bestSize: undefined,
-    gates: { ...ctx.gates, target: ctx.gates.target + PROXY.bias }, scorer: new Scorer(ctx.tmp, 'px.png'),
-  };
-  pctx.scorer.refName = 'px.png';
-  return pctx;
-}
-
-/** Encode the full photo once at setting k (no scoring). */
-async function encodeFull(ctx, key, k, onStage, tag = '') {
-  const enc = ENCODERS[key];
-  if (enc.prepare) await enc.prepare(ctx);
-  const out = `${key}_f${tag}${enc.ext}`;
-  onStage(`${enc.label} ${enc.show(k)}`);
-  const r = await slotted(1, () => enc.encode(ctx, k, out));
-  if (r.code !== 0 || !fs.existsSync(path.join(ctx.tmp, out))) throw new Error(`${enc.label}: ${tail(r)}`);
-  if (enc.family === 'jpg') await fsp.writeFile(path.join(ctx.tmp, out), finalizeJpeg(ctx, await fsp.readFile(path.join(ctx.tmp, out))));
-  return {
-    key, label: enc.label, ext: enc.ext, family: enc.family, file: out, size: (await fsp.stat(path.join(ctx.tmp, out))).size,
-    score: null, setting: enc.show(k), k, belowTarget: false, probes: 1, unverified: true,
-  };
 }
 
 /** Why a lossy result may not be saved, or null when it meets the selected quality.
@@ -383,49 +346,9 @@ function qualityProblem(c, ctx) {
   return null;
 }
 
-/** Full-photo check of a crop-chosen candidate (one scorer call, with Butteraugli when the mode
- *  uses it). If it falls short, raise the setting by the measured gap and check again (twice max). */
-async function verifyFull(ctx, c, onStage) {
-  const enc = ENCODERS[c.key], g = ctx.gates, withBa = !!ctx.speed.butteraugli;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    onStage(`Checking ${c.label} ${c.setting}`);
-    const q = await scoreCandidate(ctx, enc, c.file, withBa);
-    c.score = q.s2; c.grain = q.grain; if (withBa) { c.ba = q.ba; c.ba3 = q.ba3; }
-    const baOk = !withBa || q.ba < 0 || q.ba <= g.baMax;
-    if (q.s2 >= g.target && q.grain >= g.grainMin && baOk) {
-      c.unverified = false;
-      // Passed by a wide margin: the crops were too careful for this photo. One step down,
-      // aimed just above the target; keep it only if it also passes everything.
-      const over = q.s2 - (g.target + ctx.speed.tol / 2);
-      if (attempt === 0 && q.s2 - g.target > ctx.speed.tol && q.grain >= g.grainMin + 0.03) {
-        const kd = enc.int ? Math.round(c.k - Math.max(1, over / enc.slope)) : +(c.k - over / enc.slope).toFixed(3);
-        if (kd !== c.k && kd >= enc.range[0]) {
-          try {
-            const n = await encodeFull(ctx, c.key, kd, onStage, 'd');
-            onStage(`Checking ${c.label} ${n.setting}`);
-            const q2 = await scoreCandidate(ctx, enc, n.file, withBa);
-            if (q2.s2 >= g.target && q2.grain >= g.grainMin && (!withBa || q2.ba < 0 || q2.ba <= g.baMax) && n.size < c.size) {
-              Object.assign(c, { file: n.file, size: n.size, k: kd, setting: n.setting, score: q2.s2, grain: q2.grain, probes: c.probes + 1 });
-              if (withBa) { c.ba = q2.ba; c.ba3 = q2.ba3; }
-            }
-          } catch (e) { /* keep the checked result */ }
-        }
-      }
-      return true;
-    }
-    if (attempt === 2) return false;
-    const gap = Math.max(0.6, g.target + 0.6 - q.s2) + (q.grain < g.grainMin || !baOk ? 1.5 : 0);
-    const k2 = Math.min(enc.range[1], enc.int ? Math.round(c.k + Math.max(1, gap / enc.slope)) : +(c.k + gap / enc.slope).toFixed(3));
-    if (k2 === c.k) return false;
-    const n = await encodeFull(ctx, c.key, k2, onStage, `${attempt + 1}`);
-    Object.assign(c, { file: n.file, size: n.size, k: k2, setting: n.setting, probes: c.probes + 1 });
-  }
-  return false;
-}
-
 /** Secant search on the quality knob: smallest output meeting the SSIMULACRA2 target
  *  and the grain-retention floor, with early termination. */
-async function searchEncoder(ctx, key, onStage, maxProbes, startK = null) {
+async function searchEncoder(ctx, key, onStage, maxProbes) {
   const enc = ENCODERS[key];
   const g = ctx.gates, sp = ctx.speed;
   if (enc.prepare) await enc.prepare(ctx);
@@ -433,8 +356,8 @@ async function searchEncoder(ctx, key, onStage, maxProbes, startK = null) {
   const probes = [];
   const clamp = (k) => Math.min(enc.range[1], Math.max(enc.range[0], enc.int ? Math.round(k) : +k.toFixed(3)));
   const tryK = async (k) => {
-    const out = `${ctx.prefix || ''}${key}_${n++}${enc.ext}`;
-    onStage(`${enc.label} ${enc.show(k)}${ctx.prefix ? ' (crops)' : ''}`);
+    const out = `${key}_${n++}${enc.ext}`;
+    onStage(`${enc.label} ${enc.show(k)}`);
     const r = await slotted(1, () => enc.encode(ctx, k, out));
     if (r.code !== 0 || !fs.existsSync(path.join(ctx.tmp, out))) throw new Error(`${enc.label}: ${tail(r)}`);
     if (enc.family === 'jpg') {
@@ -449,7 +372,7 @@ async function searchEncoder(ctx, key, onStage, maxProbes, startK = null) {
     return p;
   };
   const aim = g.target + sp.tol / 2;
-  let k = clamp(startK != null ? startK : enc.predict(g.target));
+  let k = clamp(enc.predict(g.target));
   for (let i = 0; i < maxProbes; i++) {
     if (probes.some((p) => Math.abs(p.k - k) < enc.step * 0.5)) break;
     const p = await tryK(k);
@@ -607,21 +530,19 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
     if (kind !== 'heic') segs = exifSetDims(segs, raw.width, raw.height); // TIFF/WebP camera data may describe another size
     const exifNow = segs.find((x) => segIs(x, 0xe1, 'Exif\0')), xmpNow = segs.find((x) => segIs(x, 0xe1, 'http://ns.adobe.com/xap/1.0/\0'));
-    // Only MozJPEG and the crop check read the PPM: Instant with Jpegli does without it.
-    const needPpm = !!(fmtsIn.mozjpeg && !(ctx.speed.oneShot && fmtsIn.jpegli)) || opts.instantCheck === true || opts.cropSearch === true;
-    const h = await offload.rasterToInput({ ...raw, needPpm, exifTiff: exifNow ? exifNow.buf.subarray(10) : (exifTooBig ? raw.exifTiff : null), xmp: xmpNow ? xmpNow.buf.subarray(33) : null });
+    // Only MozJPEG reads the PPM: Instant with Jpegli does without it.
+    const needPpm = !!(fmtsIn.mozjpeg && !(ctx.speed.oneShot && fmtsIn.jpegli));
+    const h = await offload.rasterToInput({ ...raw, needPpm, exifTiff: exifNow ? exifNow.buf.subarray(10) : (exifTooBig ? (pol === 'no-location' ? scrubMakerPlaces(stripGpsTiff(raw.exifTiff).tiff).tiff : raw.exifTiff) : null), xmp: xmpNow ? xmpNow.buf.subarray(33) : null });
     await fsp.writeFile(path.join(tmp, ctx.inName), h.png);
     if (h.ppm) await fsp.writeFile(path.join(tmp, 'src.ppm'), h.ppm);
     ctx.metaSegs = segs;
-    if (h.exifTiff) {
-      await fsp.writeFile(path.join(tmp, 'exif.bin'), Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), h.exifTiff]));
-      ctx.exifFile = 'exif.bin';
-    }
+    if (exifTooBig) ctx.bigExif = h.exifTiff; // no room in a JPEG, but the other formats can hold it
     head = h.png;
     ctx.dims = { w: h.width, h: h.height };
   } else {
     if (!ctx.copied) await fsp.writeFile(path.join(tmp, ctx.inName), head);
     if (!isJpeg) ctx.metaSegs = pngMetaSegments(head);
+    const pngExif = !isJpeg && (extractPngMeta(ctx.metaSegs) || {}).exifTiff, pngTurn = pngExif ? exifOrientation(pngExif) : 1;
     if (isJpeg) ctx.mpf = extractMpf(head); // HDR gain map / secondary images, if intact
     if (isJpeg) {
       ctx.trailer = jpegTrailer(head, ctx.mpf);
@@ -642,7 +563,8 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         if (pol === 'none' && ctx.mpf) ctx.mpf = null; // an HDR layer needs the metadata that describes it
         if (ctx.trailer) { ctx.trailer = null; ctx.notes = (ctx.notes || []).filter((x) => !/^Extra data stored after the image/.test(x)); note('Extra data stored after the image (motion photo, camera extras) removed with the metadata'); }
         // a photo that stays sideways still needs its orientation
-        if (pol === 'none' && isJpeg && o0 > 1 && opts.autoRotate === false) ctx.metaSegs = [exifSegOf(minimalExifTiff(o0)), ...ctx.metaSegs];
+        const o1 = isJpeg ? (opts.autoRotate === false ? o0 : 1) : pngTurn;
+        if (pol === 'none' && o1 > 1) ctx.metaSegs = [exifSegOf(minimalExifTiff(o1)), ...ctx.metaSegs];
         // the work copy must not carry what was removed (WebP/AVIF/JPEG XL encoders read it from there)
         if (isJpeg) await fsp.writeFile(path.join(tmp, ctx.inName), rewriteJpegMeta(head, ctx.metaSegs));
       }
@@ -709,8 +631,7 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
             try {
               let up = readPnm(await fsp.readFile(path.join(tmp, 'raw.pnm')));
               if (doRotate) up = orientRaw(up, o);
-              const iccSeg = (ctx.metaSegs || []).filter((x) => segIs(x, 0xe2, 'ICC_PROFILE'));
-              const icc = iccSeg.length ? Buffer.concat(iccSeg.slice().sort((a, b) => a.buf[16] - b.buf[16]).map((x) => x.buf.subarray(18))) : null;
+              const icc = joinIcc(ctx.metaSegs);
               if (doRotate) ctx.metaSegs = exifUpright(ctx.metaSegs, o);
               if (rotSec) { ctx.mpf.secondaries = rotSec; ctx.metaSegs = fixContainerLengths(ctx.metaSegs, rotSec); }
               if (rz0) {
@@ -720,14 +641,9 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
                 up = { w: tw, h: th, c: up.c, data: await resample(up.data, up.w, up.h, up.c, tw, th) };
                 ctx.resized = true; ctx.metaSegs = exifSetDims(ctx.metaSegs, tw, th);
               }
-              const pmeta = extractPngMeta(ctx.metaSegs);
-              await fsp.writeFile(path.join(tmp, 'in.png'), heic.encodePNGraw(up.w, up.h, up.c, up.data, icc, 0, pmeta));
-              if (pmeta && pmeta.exifTiff) {
-                await fsp.writeFile(path.join(tmp, 'exif.bin'), Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), pmeta.exifTiff]));
-                ctx.exifFile = 'exif.bin';
-              }
-              // MozJPEG and the crop check read a PPM; Instant (Jpegli only) does not need it.
-              const needPpm = !ctx.speed.oneShot || opts.instantCheck === true || !fmtsIn.jpegli;
+              await fsp.writeFile(path.join(tmp, 'in.png'), heic.encodePNGraw(up.w, up.h, up.c, up.data, icc, 0));
+              // MozJPEG reads a PPM; Instant (Jpegli only) does not need it.
+              const needPpm = !ctx.speed.oneShot || !fmtsIn.jpegli;
               if (needPpm) await fsp.writeFile(path.join(tmp, 'src.ppm'), Buffer.concat([Buffer.from(`${up.c === 1 ? 'P5' : 'P6'}\n${up.w} ${up.h}\n255\n`, 'ascii'), up.data]));
               await fsp.rm(path.join(tmp, 'raw.pnm'), { force: true });
               ctx.inName = 'in.png'; ctx.isJpeg = false; ctx.ppm = needPpm ? 'src.ppm' : null; if (doRotate) ctx.rotated = o; ctx.dims = { w: up.w, h: up.h };
@@ -742,14 +658,8 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     const d = await slotted(1, () => run('djpeg', ['-outfile', 'dec.pnm', ctx.inName], tmp));
     if (d.code !== 0 && jpegCheckResult(d) !== 'quirk') throw new Error('Could not decode this JPEG variant');
     const raw = readPnm(await fsp.readFile(path.join(tmp, 'dec.pnm')));
-    const iccSeg = (ctx.metaSegs || []).filter((x) => segIs(x, 0xe2, 'ICC_PROFILE'));
-    const icc = iccSeg.length ? Buffer.concat(iccSeg.slice().sort((a, b) => a.buf[16] - b.buf[16]).map((x) => x.buf.subarray(18))) : null;
-    const pmeta = extractPngMeta(ctx.metaSegs);
-    await fsp.writeFile(path.join(tmp, 'in.png'), heic.encodePNGraw(raw.w, raw.h, raw.c, raw.data, icc, 0, pmeta));
-    if (pmeta && pmeta.exifTiff && !ctx.exifFile) {
-      await fsp.writeFile(path.join(tmp, 'exif.bin'), Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), pmeta.exifTiff]));
-      ctx.exifFile = 'exif.bin';
-    }
+    const icc = joinIcc(ctx.metaSegs);
+    await fsp.writeFile(path.join(tmp, 'in.png'), heic.encodePNGraw(raw.w, raw.h, raw.c, raw.data, icc, 0));
     await fsp.rename(path.join(tmp, 'dec.pnm'), path.join(tmp, 'src.ppm'));
     ctx.inName = 'in.png'; ctx.isJpeg = false; ctx.ppm = 'src.ppm';
   }
@@ -762,11 +672,11 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
   const fmts = opts.formats;
   const candidates = [];
   const errors = [];
-  if (ctx.metaStripped) note(pol === 'none' ? 'Metadata removed (colour profile kept)' : (!isJpeg && !isHeic ? 'Location found - all metadata removed from this PNG (it cannot be removed on its own there)' : 'Location data removed'));
+  if (fmts.webp || fmts.avif || fmts.jxl) await writeSideMeta(ctx);
+  if (ctx.metaStripped) note(pol === 'none' ? 'Metadata removed (colour profile kept)' : 'Location data removed' + (!isJpeg && !isHeic ? ' (text notes stored in this PNG went with it)' : ''));
   if (ctx.resized && ctx.dims) note(`Resized to ${ctx.dims.w} x ${ctx.dims.h}`);
   ctx.scorer = new Scorer(tmp, ctx.inName);
   ctx.scorer.refName = ctx.inName;
-  let pctx = null;
   // Screenshots and graphics: stricter quality (High preset) and full colour detail for text.
   if (opts.detectGraphics !== false && await looksLikeGraphic(ctx).catch(() => false)) {
     ctx.graphic = true;
@@ -775,11 +685,12 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     note('Screenshot or graphic detected - stricter quality and full colour detail used');
   }
   try {
+    const animated = !isJpeg && !isHeic && pngIsAnimated(head); // any other format would keep only the first picture
     for (const [key, L] of Object.entries(LOSSLESS)) {
       if (isHeic) break; // a lossless copy of a decoded HEIC is always far larger
       const allowed = key === 'png' ? !isJpeg : (key === 'jxl' ? fmts.jxl : fmts.webp);
       if (!allowed) continue;
-      if (isJpeg ? !L.forJpeg : !L.forPng) continue;
+      if ((isJpeg ? !L.forJpeg : !L.forPng) || (animated && key !== 'png')) continue;
       if (opts.mode === 'smart' && (opts.speed === 'fast' || opts.speed === 'instant') && key !== 'png') continue;
       onStage(L.label);
       const out = `ll_${key}${L.ext}`;
@@ -796,33 +707,19 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
       }
     }
 
-    const animated = !isJpeg && !isHeic && pngIsAnimated(head); // a lossy copy would keep only the first frame
     const lossyAllowed = opts.mode === 'smart' && (isJpeg || isHeic || (opts.pngLossy && !animated));
     if (lossyAllowed) {
       let keys = Object.keys(ENCODERS).filter((k) => fmts[k] && (!alpha || ENCODERS[k].alpha));
       if (!mozOk && keys.includes('mozjpeg')) { errors.push('MozJPEG: skipped (PNG has a colour profile)'); keys = keys.filter((k) => k !== 'mozjpeg'); }
+      // The bundled AVIF encoder turns 16-bit gray PNGs almost white.
+      if (!isJpeg && !isHeic && head[24] === 16 && (head[25] === 0 || head[25] === 4) && keys.includes('avif')) { errors.push('AVIF: skipped (16-bit gray PNG)'); keys = keys.filter((k) => k !== 'avif'); }
       ctx.primary = keys.includes('jpegli') ? 'jpegli' : keys[0];
-      // Crop mosaic only when one of the two opt-in features asks for it (both are off by default).
-      const wantProxy = (ctx.speed.oneShot && opts.instantCheck === true) || (!ctx.speed.oneShot && opts.cropSearch === true && opts.speed !== 'max');
-      pctx = wantProxy ? await buildProxy(ctx).catch(() => null) : null;
-      if (pctx) { pctx.primary = ctx.primary; pctx.speed = ctx.speed; }
       if (opts.speed === 'fast' || opts.speed === 'instant') keys = keys.filter((k) => k === ctx.primary);
       if (ctx.speed.oneShot && ctx.primary) {
         // JPEGmini-style: a single encode, no quality checks.
         const enc = ENCODERS[ctx.primary];
         if (enc.prepare) await enc.prepare(ctx);
-        let k = enc.predict(ctx.gates.target);
-        // Safety check: try the standard setting on a mosaic of crops first; if this photo needs
-        // more quality (grain, night shots), step the setting until the crops pass.
-        if (pctx && opts.instantCheck === true) {
-          try {
-            pctx.speed = { ...ctx.speed, tol: 1.0 };
-            const pr = await searchEncoder(pctx, ctx.primary, onStage, 3);
-            // Only ever raise quality, and at most to the High preset's setting.
-            const cap = enc.predict(Math.min(95, ctx.gates.target + 5));
-            if (pr.k > k) { k = Math.min(pr.k, cap); ctx.adjusted = true; }
-          } catch (e) { /* check not possible: use the standard setting */ }
-        }
+        const k = enc.predict(ctx.gates.target);
         const out = `${ctx.primary}_0${enc.ext}`;
         onStage(`${enc.label} ${enc.show(k)}`);
         const r = await slotted(1, () => enc.encode(ctx, k, out));
@@ -830,23 +727,14 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
         if (enc.family === 'jpg') await fsp.writeFile(path.join(tmp, out), finalizeJpeg(ctx, await fsp.readFile(path.join(tmp, out))));
         candidates.push({
           key: ctx.primary, label: enc.label, ext: enc.ext, family: enc.family, file: out,
-          size: (await fsp.stat(path.join(tmp, out))).size, score: null, setting: enc.show(k) + (ctx.adjusted ? ' (raised for this photo)' : ''), k, belowTarget: false, probes: 1,
+          size: (await fsp.stat(path.join(tmp, out))).size, score: null, setting: enc.show(k), k, belowTarget: false, probes: 1,
         });
         keys = [];
       }
       // Primary encoder first (sets the size to beat), the rest in parallel after it.
-      const useProxy = pctx && opts.speed !== 'max' && opts.cropSearch === true; // measured: ~20-25 % faster, 1-2 % larger files - off by default
       const runKey = async (k) => {
         try {
           const n = k === ctx.primary ? ctx.speed.probes : ctx.speed.probesOther || ctx.speed.probes;
-          if (useProxy) {
-            // Crops choose the setting; the full photo is encoded once, unscored. Only the
-            // winner gets a full-size check below (verifyFull), so the slow scorer runs ~once.
-            try {
-              const pr = await searchEncoder(pctx, k, onStage, n);
-              if (!pr.belowTarget) { candidates.push(await encodeFull(ctx, k, pr.k, onStage)); return; }
-            } catch (e) { /* fall through to the full search */ }
-          }
           candidates.push(await searchEncoder(ctx, k, onStage, n));
         } catch (e) { errors.push(String(e.message || e)); }
       };
@@ -855,17 +743,6 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     }
     candidates.sort((a, b) => a.size - b.size);
     let winner = pickWinner(candidates, opts);
-    // Crop-based candidates: check the pick on the full photo; fix it up or fall back if it misses.
-    for (let guard = 0; winner && winner.unverified && guard < candidates.length + 2; guard++) {
-      const ok = await verifyFull(ctx, winner, onStage);
-      if (!ok) {
-        winner.rejected = true;
-        errors.push(`${winner.label}: crop estimate missed on the full photo - searched again`);
-        try { const c = await searchEncoder(ctx, winner.key, onStage, ctx.speed.probes); candidates.push(c); } catch (e) { errors.push(String(e.message || e)); }
-      }
-      // If the check raised its size, another encoder may now be smaller: re-pick (and check that one).
-      winner = pickWinner(candidates.filter((c) => !c.rejected), opts);
-    }
 
     // Final validation of the pick with Butteraugli (the slow metric runs once per image).
     if (winner && !winner.lossless && ctx.speed.butteraugli && winner.ba == null) {
@@ -915,7 +792,6 @@ async function buildCandidatesIn(file, opts, onStage, { src, head, isHeic, isJpe
     return { ctx, tmp, ext, candidates: candidates.filter((c) => !c.rejected), errors, notes: ctx.notes || [], winner };
   } finally {
     await ctx.scorer.close();
-    if (pctx) await pctx.scorer.close();
   }
 }
 
@@ -974,22 +850,10 @@ const LOSSLESS_WIN = { key: 'lossless', label: 'Lossless repack', score: 100, se
 
 module.exports = {
   SPEED,
-  ENCODERS,
-  LOSSLESS,
-  COMPAT_RANK,
-  PROXY,
   LOSSLESS_WIN,
-  qualityGates,
-  Scorer,
   jpegliProgLevel,
-  writePPM,
-  scoreCandidate,
-  buildProxy,
-  encodeFull,
-  verifyFull,
   qualityProblem,
   searchEncoder,
-  pickWinner,
   buildCandidates,
   summarize,
   losslessRepack,

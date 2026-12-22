@@ -118,9 +118,6 @@ async function runCli(argv) {
 }
 
 module.exports = {
-  DEFAULT_OPTS,
-  CLI_HELP,
-  CLI_PACK,
   parseCli,
   runCli,
 };

@@ -57,7 +57,7 @@ All build and packaging scripts default to repo-relative paths (staging under `o
 ## Tests
 
 ```
-npm test                         # standalone suites; without the encoders (CI) crash_recovery and the whole-batch parts of inputs, stop_offload, deep_audit and files_and_places are skipped and say so
+npm test                         # standalone suites; without the encoders (CI) crash_recovery and the whole-batch parts of inputs, stop_offload, deep_audit, files_and_places and formats are skipped and say so
 npm run lint:syntax              # syntax-check JS files across src/ (incl. src/engine/), tests/, and build/
 node tests/audit_fixes_test.js   # standalone audit regression tests
 node tests/run_tests.js          # full corpus regression suite
@@ -65,6 +65,7 @@ node tests/undo_cli_test.js      # undo, folder structure, command line
 node tests/win_audit_test.js     # header parsing, dates, packing, Windows specifics
 node tests/inputs_test.js        # resize, metadata options, WebP and TIFF input
 node tests/deep_audit_test.js    # TIFF/HEIC/PNG fidelity, location removal, changed originals (22 Dec 2026 audit)
+node tests/formats_test.js       # WebP, AVIF, JPEG XL and PNG results: camera data, colour profile, location, animation
 node tests/files_and_places_test.js  # which files are taken, drone locations, disconnected drives, Save as
 node tests/portable_test.js      # everything stays in the data folder next to the exe
 node tests/stress_test.js <dir>  # stop mid-batch, full disk, name clashes, odd names (needs 12+ JPEGs)
@@ -83,6 +84,8 @@ Version 1.0.0 (15 Dec 2026) is the first public release. Known limits:
 - TIFF: Zstandard, LZMA, WebP and JPEG 2000 compression, separate colour planes, 4-bit gray and BigTIFF are not read; such files are left untouched.
 - Balanced and Maximum: the Butteraugli check skips up to 511 px at the right and bottom edge.
 - Motion-photo data is carried over byte for byte, verified on a Samsung file only.
+- AVIF is not offered for 16-bit gray PNGs: the bundled encoder turns them white. Animated PNGs stay PNG; animated WebP is refused.
+- WebP, AVIF and JPEG XL results carry EXIF, XMP and the colour profile, but no IPTC, HDR gain map or data stored after the image.
 - Undo covers the last batch only.
 - Live Photo pairs are not handled. The app is not code-signed.
 - The packaged app was tested mainly through its source on Windows and Linux; see `tests/` for what is covered.

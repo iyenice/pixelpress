@@ -324,6 +324,11 @@ function appendPngMeta(parts, meta) {
   if (meta.exifTiff && meta.exifTiff.length > 8) parts.push(...chunk('eXIf', meta.exifTiff));
   if (meta.xmp && meta.xmp.length) parts.push(...chunk('iTXt', Buffer.concat([Buffer.from('XML:com.adobe.xmp\0\0\0\0\0', 'latin1'), meta.xmp])));
 }
+/** A PNG file with camera data and XMP added right after its header. */
+function pngWithMeta(buf, meta) {
+  const add = []; appendPngMeta(add, meta);
+  return Buffer.concat([buf.subarray(0, 33), ...add, buf.subarray(33)]);
+}
 function encodePNG(width, height, rgba, hasAlpha, icc, level = 1, gray = false, meta = null) {
   const ch = gray ? 1 : hasAlpha ? 4 : 3;
   const raw = Buffer.allocUnsafe((width * ch + 1) * height);
@@ -415,4 +420,4 @@ function encodePNGraw(width, height, c, data, icc, level = 1, meta = null) {
   parts.push(...chunk('IDAT', zlib.deflateSync(raw, { level })), ...chunk('IEND', Buffer.alloc(0)));
   return Buffer.concat(parts);
 }
-module.exports = { crc32js, heicToPng, heicDecode, rasterToInput, heifMetadata, resetOrientation, encodePNG, encodePNGraw, exifSegment };
+module.exports = { crc32js, heicToPng, heicDecode, rasterToInput, heifMetadata, resetOrientation, encodePNG, encodePNGraw, pngWithMeta, exifSegment };

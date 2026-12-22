@@ -67,4 +67,4 @@ function setupPortable(app, { baseDir, env = process.env } = {}) {
 
 const portableState = () => state;
 
-module.exports = { setupPortable, portableState, copyOldProfile };
+module.exports = { setupPortable, portableState };

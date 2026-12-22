@@ -126,7 +126,7 @@ function mkPng(w, h, ct, extra = []) {
     'APP_VERSION', 'jpegliProgLevel', 'applyDates', 'msToFiletime', 'sniff',
     'jpegSegments', 'jpegComponents', 'jpegNeedsDecode', 'jpegEnd', 'jpegTrailer',
     'jpegCheckResult', 'parseCli', 'runCli', 'runBatch', 'undoLastBatch', 'undoInfo',
-    'parseRecycleInfo', 'recycleFind', 'outDirFor', 'looksLikeGraphic', 'exifMake',
+    'parseRecycleInfo', 'outDirFor', 'looksLikeGraphic', 'exifMake',
     'exifUpright', 'fixContainerLengths', 'extractApp14', 'spliceApp14', 'cleanStaleTemp',
     'losslessRepack', 'jpegSampling', 'jpegQuality', 'journalRecover', 'journalLog',
     'journalStart', 'placeOutput', 'verifyOutput', 'optimizedBy', 'addComment', 'MEM',

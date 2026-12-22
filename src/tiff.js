@@ -101,4 +101,4 @@ function tiffPixels(head, page) {
   return rgba;
 }
 
-module.exports = { tiffProblem, tiffPixels, unlzw, unpackBits };
+module.exports = { tiffProblem, tiffPixels };

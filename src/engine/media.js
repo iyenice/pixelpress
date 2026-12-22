@@ -342,6 +342,12 @@ function extractPngMeta(segs) {
   return exifTiff || xmp ? { exifTiff, xmp } : null;
 }
 
+/** The colour profile, put together from its JPEG segments (in their numbered order), or null. */
+function joinIcc(segs) {
+  const parts = (segs || []).filter((x) => segIs(x, 0xe2, 'ICC_PROFILE')).sort((a, b) => a.buf[16] - b.buf[16]);
+  return parts.length ? Buffer.concat(parts.map((x) => x.buf.subarray(18))) : null;
+}
+
 /** Android Ultra HDR keeps the gain map's byte length in the main XMP (GContainer). */
 function fixContainerLengths(segs, secondaries) {
   return segs.map((s) => {
@@ -792,8 +798,7 @@ module.exports = {
   HEIC_EXT,
   ISO_GAINMAP,
   sniff,
-  walkJpegHeader,
-  jpegOrientation,
+    jpegOrientation,
   jpegSegments,
   segIs,
   metaSegmentsFromJpeg,
@@ -809,6 +814,7 @@ module.exports = {
   extractApp14,
   spliceApp14,
   extractPngMeta,
+  joinIcc,
   fixContainerLengths,
   addComment,
   optimizedBy,
@@ -822,8 +828,7 @@ module.exports = {
   orientRaw,
   orientPixels,
   exifUpright,
-  pngHasChunkBeforeIdat,
-  pngHasAlpha,
+    pngHasAlpha,
   pngHasIcc,
   jpegComponents,
   jpegNeedsDecode,

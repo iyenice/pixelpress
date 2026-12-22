@@ -399,6 +399,19 @@ function webpDims(buf) {
   } catch {}
   return null;
 }
+/** A WebP file with this colour profile, camera data and XMP (and no other metadata). */
+function webpWithMeta(buf, { icc = null, exifTiff = null, xmp = null } = {}) {
+  const c = riffChunks(buf), dims = webpDims(buf), image = c && ['ALPH', 'VP8 ', 'VP8L'].filter((id) => c[id]);
+  if (!image || !image.length || !dims || c.ANIM) throw new Error('WebP: unexpected encoder output');
+  if (!icc && !exifTiff && !xmp && !c.VP8X) return buf;
+  const alpha = !!c.ALPH || !!(c.VP8L && c.VP8L[4] & 0x10);
+  const chunk = (id, d) => { const h = Buffer.alloc(8); h.write(id, 0, 'latin1'); h.writeUInt32LE(d.length, 4); return Buffer.concat([h, d, Buffer.alloc(d.length & 1)]); };
+  const x = Buffer.alloc(10); x[0] = (icc ? 0x20 : 0) | (alpha ? 0x10 : 0) | (exifTiff ? 0x08 : 0) | (xmp ? 0x04 : 0);
+  x.writeUIntLE(dims.w - 1, 4, 3); x.writeUIntLE(dims.h - 1, 7, 3);
+  const body = Buffer.concat([Buffer.from('WEBP', 'latin1'), chunk('VP8X', x), ...(icc ? [chunk('ICCP', icc)] : []), ...image.map((id) => chunk(id, c[id])), ...(exifTiff ? [chunk('EXIF', exifTiff)] : []), ...(xmp ? [chunk('XMP ', xmp)] : [])]);
+  const h = Buffer.alloc(8); h.write('RIFF', 0, 'latin1'); h.writeUInt32LE(body.length, 4);
+  return Buffer.concat([h, body]);
+}
 function readPam(buf) {
   const end = buf.indexOf('ENDHDR\n');
   if (buf.toString('latin1', 0, 2) !== 'P7' || end < 0) throw new Error('unexpected decoder output');
@@ -579,5 +592,5 @@ module.exports = {
   WEBP_EXT, TIFF_EXT,
   resizeSpec, resizeTarget, resampleSync, resample,
   metaPolicy, applyMetaPolicy, stripMpfPlaces, stripGpsTiff, stripGpsXmp, stripIptcPlaces, scrubMakerPlaces, minimalExifTiff, exifSetDims, exifSetDimsTiff, exifSegOf, xmpSegOf, rewriteJpegMeta,
-  riffChunks, webpDims, decodeWebp, tiffToExif, tiffDims, decodeTiff, foreignDims, exifOrientation,
+  riffChunks, webpDims, webpWithMeta, decodeWebp, decodeTiff, foreignDims, exifOrientation,
 };
